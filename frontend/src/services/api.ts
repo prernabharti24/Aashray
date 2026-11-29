@@ -1,4 +1,15 @@
-import type { ShelterDesign, Climate, MaterialsDB, SimulationResult, ComparisonResponse, FloorPlanAnalysisResponse } from '../types';
+import type {
+  ShelterDesign,
+  Climate,
+  MaterialsDB,
+  SimulationResult,
+  ComparisonResponse,
+  FloorPlanAnalysisResponse,
+  ArchitectProfile,
+  ProjectSummary,
+  ProjectDetailResponse,
+  CreateProjectInput
+} from '../types';
 
 const API_BASE = 'http://localhost:8000/api';
 
@@ -362,7 +373,7 @@ export async function runSimulationApi(
   try {
     const res = await fetch(`${API_BASE}/simulate`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getAuthHeaders(),
       body: JSON.stringify({
         design,
         initial_temp_c: initialTemp,
@@ -763,4 +774,168 @@ function generateClientRecommendation(currentDesign: ShelterDesign): ComparisonR
     ],
     architectural_reasoning: reasons
   };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AUTH & ARCHITECT WORKSPACE API CALLS
+// ─────────────────────────────────────────────────────────────────────────────
+
+export function getAuthToken(): string | null {
+  return localStorage.getItem('aashray_token') || sessionStorage.getItem('aashray_token');
+}
+
+export function setAuthToken(token: string | null, rememberMe = true) {
+  if (!token) {
+    localStorage.removeItem('aashray_token');
+    sessionStorage.removeItem('aashray_token');
+  } else if (rememberMe) {
+    localStorage.setItem('aashray_token', token);
+    sessionStorage.removeItem('aashray_token');
+  } else {
+    sessionStorage.setItem('aashray_token', token);
+    localStorage.removeItem('aashray_token');
+  }
+}
+
+export function getAuthHeaders(): HeadersInit {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+export async function fetchCurrentUserApi(): Promise<ArchitectProfile> {
+  const res = await fetch(`${API_BASE}/auth/me`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error('Failed to fetch architect profile');
+  }
+  return res.json();
+}
+
+export async function fetchArchitectProjectsApi(status?: string, search?: string): Promise<ProjectSummary[]> {
+  const params = new URLSearchParams();
+  if (status) params.append('status', status);
+  if (search) params.append('search', search);
+
+  const query = params.toString() ? `?${params.toString()}` : '';
+  const res = await fetch(`${API_BASE}/workspace/projects${query}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error('Failed to fetch architect projects');
+  }
+  return res.json();
+}
+
+export async function fetchProjectByIdApi(projectId: string): Promise<ProjectDetailResponse> {
+  const res = await fetch(`${API_BASE}/workspace/projects/${projectId}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error('Failed to retrieve project');
+  }
+  return res.json();
+}
+
+export async function createArchitectProjectApi(input: CreateProjectInput): Promise<ProjectSummary> {
+  const res = await fetch(`${API_BASE}/workspace/projects`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to create new project');
+  }
+  return res.json();
+}
+
+export async function updateArchitectProjectApi(projectId: string, patch: Partial<ShelterDesign>): Promise<ProjectSummary> {
+  const res = await fetch(`${API_BASE}/workspace/projects/${projectId}`, {
+    method: 'PUT',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to update project');
+  }
+  return res.json();
+}
+
+export async function renameArchitectProjectApi(projectId: string, name: string): Promise<ProjectSummary> {
+  const res = await fetch(`${API_BASE}/workspace/projects/${projectId}/rename`, {
+    method: 'PATCH',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ name }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to rename project');
+  }
+  return res.json();
+}
+
+export async function updateArchitectProjectStatusApi(projectId: string, status: 'in_progress' | 'completed'): Promise<ProjectSummary> {
+  const res = await fetch(`${API_BASE}/workspace/projects/${projectId}/status`, {
+    method: 'PATCH',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ status }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to update project status');
+  }
+  return res.json();
+}
+
+export async function deleteArchitectProjectApi(projectId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/workspace/projects/${projectId}`, {
+    method: 'DELETE',
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to delete project');
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PERSONAL USER DASHBOARD
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface UserDashboardData {
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    role: string;
+    member_since: string | null;
+  };
+  statistics: {
+    total_projects: number;
+    active_projects: number;
+    completed_projects: number;
+    recent_activity_count: number;
+  };
+  active_projects: ProjectSummary[];
+  completed_projects: ProjectSummary[];
+  recent_activity: ProjectSummary[];
+}
+
+export async function fetchUserDashboardApi(): Promise<UserDashboardData> {
+  const res = await fetch(`${API_BASE}/user/dashboard`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to fetch dashboard data');
+  }
+  return res.json();
 }

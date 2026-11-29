@@ -61,6 +61,7 @@ class ShelterModel(Base):
 
     id = Column(String(100), primary_key=True, index=True)
     name = Column(String(150), nullable=False)
+    user_id = Column(String(100), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     location_id = Column(String(50), ForeignKey("climates.id"), nullable=False)
     shelter_type = Column(String(100), nullable=False)
     length_m = Column(Float, nullable=False)
@@ -75,16 +76,22 @@ class ShelterModel(Base):
     window_height_m = Column(Float, nullable=False)
     glazing_id = Column(String(50), ForeignKey("materials.id"), nullable=False)
     advanced_settings = Column(JSON, nullable=True)
+    floorplan_id = Column(String(100), ForeignKey("floorplans.id", ondelete="SET NULL"), nullable=True)
+    status = Column(String(50), default="in_progress")  # 'in_progress', 'completed'
+    redesigned_config = Column(JSON, nullable=True)
+    last_active_step = Column(String(50), default="design")
     is_default = Column(Boolean, default=False)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
     # Relationships
+    user = relationship("UserModel", back_populates="shelters", foreign_keys=[user_id])
     climate = relationship("ClimateModel", foreign_keys=[location_id])
     wall_material = relationship("MaterialModel", foreign_keys=[wall_material_id])
     roof_material = relationship("MaterialModel", foreign_keys=[roof_material_id])
     insulation_material = relationship("MaterialModel", foreign_keys=[insulation_id])
     glazing_material = relationship("MaterialModel", foreign_keys=[glazing_id])
+    floorplan = relationship("FloorPlanModel", foreign_keys=[floorplan_id])
 
     simulations = relationship("SimulationModel", back_populates="shelter", cascade="all, delete-orphan")
     reports = relationship("DesignReportModel", back_populates="shelter", cascade="all, delete-orphan")
@@ -139,6 +146,9 @@ class UserModel(Base):
     role = Column(String(50), default="architect")
     password_hash = Column(String(255), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
+    # Relationships
+    shelters = relationship("ShelterModel", back_populates="user", cascade="all, delete-orphan")
 
 
 class FloorPlanModel(Base):

@@ -13,6 +13,7 @@ class AdvancedSettings(BaseModel):
 class ShelterDesign(BaseModel):
     id: str = "shelter_01"
     name: str = "Ladakh Winter Shelter"
+    user_id: Optional[str] = None
     location_id: str = "ladakh"
     shelter_type: str = "Community Shelter"
     length_m: float = Field(default=4.0, ge=1.5, le=30.0)
@@ -27,6 +28,12 @@ class ShelterDesign(BaseModel):
     window_height_m: float = Field(default=1.0, ge=0.3, le=3.0)
     glazing_id: str = "single_clear"
     advanced_settings: AdvancedSettings = Field(default_factory=AdvancedSettings)
+    floorplan_id: Optional[str] = None
+    status: str = "in_progress"
+    redesigned_config: Optional[Dict[str, Any]] = None
+    last_active_step: str = "design"
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
 
 class HourlyPoint(BaseModel):
     hour: int
@@ -170,6 +177,106 @@ class UserAuthResponse(BaseModel):
     message: str
     token: str
     user: UserResponse
+
+
+class ProjectCreateRequest(BaseModel):
+    name: str
+    location_id: str = "ladakh"
+    shelter_type: str = "Community Shelter"
+    length_m: float = Field(default=4.0, ge=1.5, le=30.0)
+    width_m: float = Field(default=3.0, ge=1.5, le=30.0)
+    height_m: float = Field(default=2.8, ge=1.8, le=10.0)
+    orientation_deg: float = Field(default=180.0, ge=0.0, le=360.0)
+    wall_material_id: str = "adobe_mud"
+    roof_material_id: str = "mud_straw_timber"
+    insulation_id: str = "straw_woodwool"
+    window_count: int = Field(default=2, ge=0, le=12)
+    window_width_m: float = Field(default=1.2, ge=0.3, le=4.0)
+    window_height_m: float = Field(default=1.0, ge=0.3, le=3.0)
+    glazing_id: str = "double_low_e"
+    advanced_settings: Optional[AdvancedSettings] = None
+    floorplan_id: Optional[str] = None
+    status: str = "in_progress"
+
+
+class ProjectUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    location_id: Optional[str] = None
+    shelter_type: Optional[str] = None
+    length_m: Optional[float] = None
+    width_m: Optional[float] = None
+    height_m: Optional[float] = None
+    orientation_deg: Optional[float] = None
+    wall_material_id: Optional[str] = None
+    roof_material_id: Optional[str] = None
+    insulation_id: Optional[str] = None
+    window_count: Optional[int] = None
+    window_width_m: Optional[float] = None
+    window_height_m: Optional[float] = None
+    glazing_id: Optional[str] = None
+    advanced_settings: Optional[AdvancedSettings] = None
+    floorplan_id: Optional[str] = None
+    status: Optional[str] = None
+    redesigned_config: Optional[Dict[str, Any]] = None
+    last_active_step: Optional[str] = None
+
+
+class ProjectRenameRequest(BaseModel):
+    name: str
+
+
+class ProjectStatusRequest(BaseModel):
+    status: str  # 'in_progress' or 'completed'
+
+
+class ProjectSummaryResponse(BaseModel):
+    id: str
+    name: str
+    user_id: Optional[str] = None
+    location_id: str
+    location_name: Optional[str] = None
+    region: Optional[str] = None
+    shelter_type: str
+    length_m: float
+    width_m: float
+    height_m: float
+    orientation_deg: float
+    wall_material_id: str
+    wall_material_name: Optional[str] = None
+    roof_material_id: str
+    roof_material_name: Optional[str] = None
+    insulation_id: str
+    insulation_name: Optional[str] = None
+    window_count: int
+    window_width_m: float
+    window_height_m: float
+    glazing_id: str
+    glazing_name: Optional[str] = None
+    advanced_settings: Optional[Dict[str, Any]] = None
+    floorplan_id: Optional[str] = None
+    status: str = "in_progress"
+    redesigned_config: Optional[Dict[str, Any]] = None
+    last_active_step: str = "design"
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    has_simulation: bool = False
+    mean_indoor_temp: Optional[float] = None
+    temp_at_2am: Optional[float] = None
+    peak_heat_loss_kw: Optional[float] = None
+    comfort_verdict: Optional[str] = None
+    simulation_id: Optional[str] = None
+
+
+class ArchitectProfileResponse(BaseModel):
+    id: str
+    email: str
+    name: str
+    role: str
+    total_projects: int = 0
+    in_progress_projects: int = 0
+    completed_projects: int = 0
+    created_at: Optional[str] = None
+
 
 
 

@@ -114,7 +114,7 @@ interface LoginFormProps {
 }
 
 const LoginForm: React.FC<LoginFormProps> = ({ onSwitchToSignup }) => {
-  const { setActivePage } = useShelter();
+  const { setActivePage, login } = useShelter();
   const [fields, setFields] = useState<LoginFields>({ email: '', password: '', rememberMe: false });
   const [showPassword, setShowPassword] = useState(false);
   const [errors, setErrors] = useState<FieldError>({});
@@ -150,12 +150,15 @@ const LoginForm: React.FC<LoginFormProps> = ({ onSwitchToSignup }) => {
 
       if (res.ok) {
         const data = await res.json();
-        if (data?.token) {
+        if (data?.token && data?.user) {
+          await login(data.token, data.user, fields.rememberMe);
+        } else if (data?.token) {
           if (fields.rememberMe) localStorage.setItem('aashray_token', data.token);
           else sessionStorage.setItem('aashray_token', data.token);
+          setActivePage('workspace');
         }
-        setNotice({ type: 'success', message: 'Login successful! Redirecting…' });
-        setTimeout(() => setActivePage('dashboard'), 800);
+        setNotice({ type: 'success', message: 'Welcome back, Architect! Redirecting to your Personal Workspace…' });
+        setTimeout(() => setActivePage('workspace'), 600);
       } else {
         const err = await res.json().catch(() => ({}));
         setNotice({

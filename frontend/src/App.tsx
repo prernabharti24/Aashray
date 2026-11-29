@@ -4,6 +4,7 @@ import { Navbar } from './components/layout/Navbar';
 import { Footer } from './components/layout/Footer';
 import { HomePage } from './components/home/HomePage';
 import { DashboardPage } from './components/dashboard/DashboardPage';
+import { UserDashboardPage } from './components/workspace/UserDashboardPage';
 import { DesignPage } from './components/design/DesignPage';
 import { SimulationPage } from './components/simulation/SimulationPage';
 import { ResultsPage } from './components/results/ResultsPage';
@@ -29,6 +30,7 @@ export const AppContent: React.FC = () => {
       <main className="flex-1">
         {activePage === 'home' && <HomePage />}
         {activePage === 'dashboard' && <DashboardPage />}
+        {activePage === 'workspace' && <UserDashboardPage />}
         {activePage === 'design' && <DesignPage />}
         {activePage === 'simulation' && <SimulationPage />}
         {activePage === 'results' && <ResultsPage />}

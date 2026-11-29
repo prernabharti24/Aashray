@@ -4,7 +4,12 @@ import type {
   SimulationResult,
   ComparisonResponse,
   Climate,
-  MaterialsDB
+  MaterialsDB,
+  User,
+  ArchitectProfile,
+  ProjectSummary,
+  ProjectDetailResponse,
+  CreateProjectInput
 } from '../types';
 import {
   DEFAULT_SHELTER,
@@ -13,7 +18,13 @@ import {
   fetchClimates,
   fetchMaterials,
   runSimulationApi,
-  fetchRecommendationApi
+  fetchRecommendationApi,
+  getAuthToken,
+  setAuthToken,
+  fetchCurrentUserApi,
+  fetchProjectByIdApi,
+  createArchitectProjectApi,
+  updateArchitectProjectApi
 } from '../services/api';
 
 interface ShelterContextType {
@@ -40,6 +51,18 @@ interface ShelterContextType {
   runSimulation: (initialTemp?: number) => Promise<SimulationResult>;
   runComparison: () => Promise<ComparisonResponse>;
   applyRecommendedDesign: (recDesign: ShelterDesign) => void;
+
+  // Architect Workspace & Auth
+  currentUser: ArchitectProfile | null;
+  authToken: string | null;
+  currentProjectId: string | null;
+  activeProjectSummary: ProjectSummary | null;
+  login: (token: string, user: User, rememberMe?: boolean) => Promise<void>;
+  logout: () => void;
+  loadProject: (projectId: string) => Promise<ProjectDetailResponse>;
+  createNewProject: (input: CreateProjectInput) => Promise<ProjectSummary>;
+  saveCurrentProject: () => Promise<ProjectSummary | null>;
+  refreshProfile: () => Promise<void>;
 }
 
 const ShelterContext = createContext<ShelterContextType | undefined>(undefined);
@@ -57,6 +80,12 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [hasSimulated, setHasSimulated] = useState<boolean>(false);
 
+  // Architect Workspace state
+  const [currentUser, setCurrentUser] = useState<ArchitectProfile | null>(null);
+  const [authToken, setAuthTokenState] = useState<string | null>(getAuthToken());
+  const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
+  const [activeProjectSummary, setActiveProjectSummary] = useState<ProjectSummary | null>(null);
+
   useEffect(() => {
     async function loadData() {
       try {
@@ -68,7 +97,142 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
     loadData();
+
+    // Check for existing authenticated session
+    const token = getAuthToken();
+    if (token) {
+      fetchCurrentUserApi()
+        .then(profile => {
+          setCurrentUser(profile);
+          setAuthTokenState(token);
+        })
+        .catch(err => {
+          console.warn("Session token expired or invalid:", err);
+          setAuthToken(null);
+          setCurrentUser(null);
+          setAuthTokenState(null);
+        });
+    }
   }, []);
+
+  const login = async (token: string, user: User, rememberMe = true) => {
+    setAuthToken(token, rememberMe);
+    setAuthTokenState(token);
+    try {
+      const profile = await fetchCurrentUserApi();
+      setCurrentUser(profile);
+    } catch {
+      setCurrentUser({
+        ...user,
+        total_projects: 0,
+        in_progress_projects: 0,
+        completed_projects: 0
+      });
+    }
+    setActivePage('workspace');
+  };
+
+  const logout = () => {
+    setAuthToken(null);
+    setAuthTokenState(null);
+    setCurrentUser(null);
+    setCurrentProjectId(null);
+    setActiveProjectSummary(null);
+    setCurrentDesign(DEFAULT_SHELTER);
+    setSimulationResult(null);
+    setHasSimulated(false);
+    setActivePage('home');
+  };
+
+  const refreshProfile = async () => {
+    if (!authToken) return;
+    try {
+      const profile = await fetchCurrentUserApi();
+      setCurrentUser(profile);
+    } catch (e) {
+      console.warn("Failed to refresh architect profile:", e);
+    }
+  };
+
+  const loadProject = async (projectId: string): Promise<ProjectDetailResponse> => {
+    setIsLoading(true);
+    try {
+      const detail = await fetchProjectByIdApi(projectId);
+      setCurrentDesign(detail.design);
+      setCurrentProjectId(projectId);
+      setActiveProjectSummary(detail.project);
+
+      if (detail.latest_simulation) {
+        setSimulationResult(detail.latest_simulation);
+        setHasSimulated(true);
+      } else {
+        setSimulationResult(null);
+        setHasSimulated(false);
+      }
+
+      setIsLoading(false);
+      return detail;
+    } catch (e) {
+      setIsLoading(false);
+      throw e;
+    }
+  };
+
+  const createNewProject = async (input: CreateProjectInput): Promise<ProjectSummary> => {
+    setIsLoading(true);
+    try {
+      const created = await createArchitectProjectApi(input);
+      setCurrentProjectId(created.id);
+      setActiveProjectSummary(created);
+
+      // Initialize currentDesign to this new project
+      setCurrentDesign({
+        id: created.id,
+        name: created.name,
+        user_id: created.user_id,
+        location_id: created.location_id,
+        shelter_type: created.shelter_type,
+        length_m: created.length_m,
+        width_m: created.width_m,
+        height_m: created.height_m,
+        orientation_deg: created.orientation_deg,
+        wall_material_id: created.wall_material_id,
+        roof_material_id: created.roof_material_id,
+        insulation_id: created.insulation_id,
+        window_count: created.window_count,
+        window_width_m: created.window_width_m,
+        window_height_m: created.window_height_m,
+        glazing_id: created.glazing_id,
+        advanced_settings: created.advanced_settings || DEFAULT_SHELTER.advanced_settings,
+        status: created.status,
+        floorplan_id: created.floorplan_id,
+        created_at: created.created_at,
+        updated_at: created.updated_at
+      });
+
+      setSimulationResult(null);
+      setHasSimulated(false);
+      setIsLoading(false);
+      await refreshProfile();
+      return created;
+    } catch (e) {
+      setIsLoading(false);
+      throw e;
+    }
+  };
+
+  const saveCurrentProject = async (): Promise<ProjectSummary | null> => {
+    if (!currentProjectId || !authToken) return null;
+    try {
+      const updated = await updateArchitectProjectApi(currentProjectId, currentDesign);
+      setActiveProjectSummary(updated);
+      await refreshProfile();
+      return updated;
+    } catch (e) {
+      console.warn("Failed to persist current project to MySQL:", e);
+      throw e;
+    }
+  };
 
   const updateDesign = (patch: Partial<ShelterDesign>) => {
     setCurrentDesign(prev => ({
@@ -151,7 +315,17 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
         hasSimulated,
         runSimulation,
         runComparison,
-        applyRecommendedDesign
+        applyRecommendedDesign,
+        currentUser,
+        authToken,
+        currentProjectId,
+        activeProjectSummary,
+        login,
+        logout,
+        loadProject,
+        createNewProject,
+        saveCurrentProject,
+        refreshProfile
       }}
     >
       {children}

@@ -11,6 +11,7 @@ export interface AdvancedSettings {
 export interface ShelterDesign {
   id: string;
   name: string;
+  user_id?: string;
   location_id: string;
   shelter_type: string;
   length_m: number;
@@ -25,6 +26,90 @@ export interface ShelterDesign {
   window_height_m: number;
   glazing_id: string;
   advanced_settings: AdvancedSettings;
+  floorplan_id?: string;
+  status?: 'in_progress' | 'completed';
+  redesigned_config?: any;
+  last_active_step?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface User {
+  id: string;
+  email: string;
+  name: string;
+  role: string;
+}
+
+export interface ArchitectProfile extends User {
+  total_projects: number;
+  in_progress_projects: number;
+  completed_projects: number;
+  created_at?: string;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  user_id?: string;
+  location_id: string;
+  location_name?: string;
+  region?: string;
+  shelter_type: string;
+  length_m: number;
+  width_m: number;
+  height_m: number;
+  orientation_deg: number;
+  wall_material_id: string;
+  wall_material_name?: string;
+  roof_material_id: string;
+  roof_material_name?: string;
+  insulation_id: string;
+  insulation_name?: string;
+  window_count: number;
+  window_width_m: number;
+  window_height_m: number;
+  glazing_id: string;
+  glazing_name?: string;
+  advanced_settings?: AdvancedSettings;
+  floorplan_id?: string;
+  status: 'in_progress' | 'completed';
+  redesigned_config?: any;
+  last_active_step: string;
+  created_at?: string;
+  updated_at?: string;
+  has_simulation?: boolean;
+  mean_indoor_temp?: number;
+  temp_at_2am?: number;
+  peak_heat_loss_kw?: number;
+  comfort_verdict?: string;
+  simulation_id?: string;
+}
+
+export interface ProjectDetailResponse {
+  project: ProjectSummary;
+  design: ShelterDesign;
+  latest_simulation?: SimulationResult | null;
+}
+
+export interface CreateProjectInput {
+  name: string;
+  location_id: string;
+  shelter_type: string;
+  length_m: number;
+  width_m: number;
+  height_m: number;
+  orientation_deg?: number;
+  wall_material_id?: string;
+  roof_material_id?: string;
+  insulation_id?: string;
+  window_count?: number;
+  window_width_m?: number;
+  window_height_m?: number;
+  glazing_id?: string;
+  advanced_settings?: Partial<AdvancedSettings>;
+  floorplan_id?: string;
+  status?: 'in_progress' | 'completed';
 }
 
 export interface Climate {

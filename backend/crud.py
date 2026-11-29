@@ -227,6 +227,7 @@ def shelter_model_to_schema(model: ShelterModel) -> ShelterDesign:
     return ShelterDesign(
         id=model.id,
         name=model.name,
+        user_id=model.user_id,
         location_id=model.location_id,
         shelter_type=model.shelter_type,
         length_m=model.length_m,
@@ -240,8 +241,64 @@ def shelter_model_to_schema(model: ShelterModel) -> ShelterDesign:
         window_width_m=model.window_width_m,
         window_height_m=model.window_height_m,
         glazing_id=model.glazing_id,
-        advanced_settings=AdvancedSettings(**adv)
+        advanced_settings=AdvancedSettings(**adv) if adv else AdvancedSettings(),
+        floorplan_id=model.floorplan_id,
+        status=model.status or "in_progress",
+        redesigned_config=model.redesigned_config,
+        last_active_step=model.last_active_step or "design",
+        created_at=str(model.created_at) if model.created_at else None,
+        updated_at=str(model.updated_at) if model.updated_at else None
     )
+
+def shelter_model_to_summary(model: ShelterModel, db: Session) -> Dict[str, Any]:
+    # Look up human-readable names
+    climate = db.query(ClimateModel).filter(ClimateModel.id == model.location_id).first()
+    wall = db.query(MaterialModel).filter(MaterialModel.id == model.wall_material_id).first()
+    roof = db.query(MaterialModel).filter(MaterialModel.id == model.roof_material_id).first()
+    insul = db.query(MaterialModel).filter(MaterialModel.id == model.insulation_id).first()
+    glaz = db.query(MaterialModel).filter(MaterialModel.id == model.glazing_id).first()
+
+    # Look up latest simulation if any
+    latest_sim = get_latest_simulation_by_shelter(db, model.id)
+
+    summary = {
+        "id": model.id,
+        "name": model.name,
+        "user_id": model.user_id,
+        "location_id": model.location_id,
+        "location_name": climate.name if climate else model.location_id,
+        "region": climate.region if climate else "",
+        "shelter_type": model.shelter_type,
+        "length_m": model.length_m,
+        "width_m": model.width_m,
+        "height_m": model.height_m,
+        "orientation_deg": model.orientation_deg,
+        "wall_material_id": model.wall_material_id,
+        "wall_material_name": wall.name if wall else model.wall_material_id,
+        "roof_material_id": model.roof_material_id,
+        "roof_material_name": roof.name if roof else model.roof_material_id,
+        "insulation_id": model.insulation_id,
+        "insulation_name": insul.name if insul else model.insulation_id,
+        "window_count": model.window_count,
+        "window_width_m": model.window_width_m,
+        "window_height_m": model.window_height_m,
+        "glazing_id": model.glazing_id,
+        "glazing_name": glaz.name if glaz else model.glazing_id,
+        "advanced_settings": model.advanced_settings,
+        "floorplan_id": model.floorplan_id,
+        "status": model.status or "in_progress",
+        "redesigned_config": model.redesigned_config,
+        "last_active_step": model.last_active_step or "design",
+        "created_at": str(model.created_at) if model.created_at else None,
+        "updated_at": str(model.updated_at) if model.updated_at else None,
+        "has_simulation": latest_sim is not None,
+        "mean_indoor_temp": latest_sim.mean_indoor_temp if latest_sim else None,
+        "temp_at_2am": latest_sim.temp_at_2am if latest_sim else None,
+        "peak_heat_loss_kw": latest_sim.peak_heat_loss_kw if latest_sim else None,
+        "comfort_verdict": latest_sim.comfort_verdict if latest_sim else None,
+        "simulation_id": latest_sim.id if latest_sim else None
+    }
+    return summary
 
 def get_all_shelters(db: Session) -> List[ShelterDesign]:
     rows = db.query(ShelterModel).order_by(ShelterModel.created_at.desc()).all()
@@ -296,6 +353,7 @@ def create_shelter(db: Session, shelter: ShelterDesign, is_default: bool = False
     adv_dict = shelter.advanced_settings.model_dump() if shelter.advanced_settings else {}
     model = ShelterModel(
         id=shelter.id or str(uuid.uuid4()),
+        user_id=shelter.user_id,
         name=shelter.name,
         location_id=shelter.location_id,
         shelter_type=shelter.shelter_type,
@@ -311,6 +369,10 @@ def create_shelter(db: Session, shelter: ShelterDesign, is_default: bool = False
         window_height_m=shelter.window_height_m,
         glazing_id=shelter.glazing_id,
         advanced_settings=adv_dict,
+        floorplan_id=shelter.floorplan_id,
+        status=shelter.status or "in_progress",
+        redesigned_config=shelter.redesigned_config,
+        last_active_step=shelter.last_active_step or "design",
         is_default=is_default
     )
     db.add(model)
@@ -338,6 +400,140 @@ def delete_shelter(db: Session, shelter_id: str) -> bool:
     db.delete(model)
     db.commit()
     return True
+
+
+# ==========================================
+# ARCHITECT WORKSPACE PROJECT CRUD
+# ==========================================
+
+def get_user_projects(
+    db: Session,
+    user_id: str,
+    status: Optional[str] = None,
+    search: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    query = db.query(ShelterModel).filter(ShelterModel.user_id == user_id)
+    if status and status in ["in_progress", "completed"]:
+        query = query.filter(ShelterModel.status == status)
+    if search and search.strip():
+        term = f"%{search.strip().lower()}%"
+        query = query.join(ClimateModel, ShelterModel.location_id == ClimateModel.id, isouter=True).filter(
+            (ShelterModel.name.ilike(term)) |
+            (ShelterModel.location_id.ilike(term)) |
+            (ClimateModel.name.ilike(term)) |
+            (ClimateModel.region.ilike(term))
+        )
+    rows = query.order_by(ShelterModel.updated_at.desc()).all()
+    return [shelter_model_to_summary(r, db) for r in rows]
+
+def get_user_project_by_id(db: Session, project_id: str, user_id: str) -> Optional[ShelterModel]:
+    return db.query(ShelterModel).filter(
+        ShelterModel.id == project_id,
+        ShelterModel.user_id == user_id
+    ).first()
+
+def create_user_project(
+    db: Session,
+    user_id: str,
+    data: Dict[str, Any]
+) -> ShelterModel:
+    proj_id = data.get("id") or f"proj_{uuid.uuid4().hex[:12]}"
+    adv_dict = data.get("advanced_settings") or {}
+    if hasattr(adv_dict, "model_dump"):
+        adv_dict = adv_dict.model_dump()
+
+    project = ShelterModel(
+        id=proj_id,
+        user_id=user_id,
+        name=data.get("name") or "New Shelter Project",
+        location_id=data.get("location_id", "ladakh"),
+        shelter_type=data.get("shelter_type", "Community Shelter"),
+        length_m=float(data.get("length_m", 4.0)),
+        width_m=float(data.get("width_m", 3.0)),
+        height_m=float(data.get("height_m", 2.8)),
+        orientation_deg=float(data.get("orientation_deg", 180.0)),
+        wall_material_id=data.get("wall_material_id", "adobe_mud"),
+        roof_material_id=data.get("roof_material_id", "thatch_reed"),
+        insulation_id=data.get("insulation_id", "straw_bale"),
+        window_count=int(data.get("window_count", 2)),
+        window_width_m=float(data.get("window_width_m", 1.2)),
+        window_height_m=float(data.get("window_height_m", 1.0)),
+        glazing_id=data.get("glazing_id", "double_low_e"),
+        advanced_settings=adv_dict,
+        floorplan_id=data.get("floorplan_id"),
+        status=data.get("status", "in_progress"),
+        redesigned_config=data.get("redesigned_config"),
+        last_active_step=data.get("last_active_step", "design"),
+        is_default=False
+    )
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+    return project
+
+def update_user_project(
+    db: Session,
+    project_id: str,
+    user_id: str,
+    patch_data: Dict[str, Any]
+) -> Optional[ShelterModel]:
+    project = get_user_project_by_id(db, project_id, user_id)
+    if not project:
+        return None
+    for k, v in patch_data.items():
+        if v is None:
+            continue
+        if k == "advanced_settings":
+            adv_val = v.model_dump() if hasattr(v, "model_dump") else v
+            project.advanced_settings = adv_val
+        elif hasattr(project, k) and k not in ["id", "user_id", "created_at"]:
+            setattr(project, k, v)
+    db.commit()
+    db.refresh(project)
+    return project
+
+def delete_user_project(db: Session, project_id: str, user_id: str) -> bool:
+    project = get_user_project_by_id(db, project_id, user_id)
+    if not project:
+        return False
+    db.delete(project)
+    db.commit()
+    return True
+
+def get_user_project_counts(db: Session, user_id: str) -> Dict[str, int]:
+    total = db.query(ShelterModel).filter(ShelterModel.user_id == user_id).count()
+    in_progress = db.query(ShelterModel).filter(
+        ShelterModel.user_id == user_id,
+        ShelterModel.status == "in_progress"
+    ).count()
+    completed = db.query(ShelterModel).filter(
+        ShelterModel.user_id == user_id,
+        ShelterModel.status == "completed"
+    ).count()
+    return {
+        "total": total,
+        "in_progress": in_progress,
+        "completed": completed
+    }
+
+
+def get_user_recent_activity(
+    db: Session,
+    user_id: str,
+    limit: int = 10
+) -> List[Dict[str, Any]]:
+    """
+    Returns the most recently updated projects for a user, regardless of status.
+    Used for the Personal Dashboard 'Recent Activity' timeline.
+    """
+    rows = (
+        db.query(ShelterModel)
+        .filter(ShelterModel.user_id == user_id)
+        .order_by(ShelterModel.updated_at.desc())
+        .limit(limit)
+        .all()
+    )
+    return [shelter_model_to_summary(r, db) for r in rows]
 
 
 # ==========================================

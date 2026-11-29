@@ -1,3 +1,4 @@
+import os
 import hashlib
 import secrets
 import hmac
@@ -6,7 +7,7 @@ import json
 import base64
 from typing import Optional, Dict, Any
 
-SECRET_KEY = secrets.token_hex(32)
+SECRET_KEY = os.getenv("SECRET_KEY", "aashray_secret_key_sih26051_drdo_2026_jwt_token_salt")
 
 def hash_password(password: str) -> str:
     """

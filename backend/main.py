@@ -2,7 +2,8 @@ import os
 # Ensure SQLAlchemy pure Python mode to avoid Windows DLL control blocking
 os.environ.setdefault("DISABLE_SQLALCHEMY_CEXT", "1")
 
-from fastapi import FastAPI, HTTPException, Response, Depends, status, File, UploadFile, Form
+from fastapi import FastAPI, HTTPException, Response, Depends, status, File, UploadFile, Form, Security
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Dict, Any, List, Optional
 from sqlalchemy.orm import Session
@@ -10,7 +11,7 @@ from sqlalchemy import text
 
 from .database import get_db, init_db
 from . import crud
-from .auth_utils import generate_session_token
+from .auth_utils import generate_session_token, verify_session_token
 from .models import (
     ShelterDesign,
     SimulationRequest,
@@ -23,7 +24,13 @@ from .models import (
     UserRegisterRequest,
     UserLoginRequest,
     UserAuthResponse,
-    UserResponse
+    UserResponse,
+    ProjectCreateRequest,
+    ProjectUpdateRequest,
+    ProjectRenameRequest,
+    ProjectStatusRequest,
+    ProjectSummaryResponse,
+    ArchitectProfileResponse
 )
 from .physics.simulation_manager import SimulationManager
 from .chart_service import generate_temperature_chart
@@ -43,6 +50,44 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+security = HTTPBearer(auto_error=False)
+
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(security),
+    db: Session = Depends(get_db)
+):
+    if not credentials or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication credentials were not provided."
+        )
+    token = credentials.credentials
+    data = verify_session_token(token)
+    if not data or "uid" not in data:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired session token."
+        )
+    user = crud.get_user_by_id(db, data["uid"])
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Architect profile not found."
+        )
+    return user
+
+def get_optional_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(security),
+    db: Session = Depends(get_db)
+):
+    if not credentials or not credentials.credentials:
+        return None
+    token = credentials.credentials
+    data = verify_session_token(token)
+    if not data or "uid" not in data:
+        return None
+    return crud.get_user_by_id(db, data["uid"])
 
 manager = SimulationManager()
 
@@ -270,9 +315,15 @@ def get_shelter(shelter_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"Database error retrieving shelter: {str(e)}")
 
 @app.post("/api/shelters", response_model=ShelterDesign, status_code=status.HTTP_201_CREATED)
-def create_shelter(shelter: ShelterDesign, db: Session = Depends(get_db)):
+def create_shelter(
+    shelter: ShelterDesign,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
     """INSERT a new shelter record into MySQL."""
     try:
+        if user and not shelter.user_id:
+            shelter.user_id = user.id
         return crud.create_shelter(db, shelter)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error creating shelter: {str(e)}")
@@ -321,8 +372,14 @@ def delete_shelter(shelter_id: str, db: Session = Depends(get_db)):
 # ==========================================
 
 @app.post("/api/simulate", response_model=SimulationResult)
-def run_simulation(req: SimulationRequest, db: Session = Depends(get_db)):
+def run_simulation(
+    req: SimulationRequest,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
     try:
+        if user and not req.design.user_id:
+            req.design.user_id = user.id
         # Save or update shelter design in MySQL
         crud.create_shelter(db, req.design)
 
@@ -531,6 +588,186 @@ def login_user(req: UserLoginRequest, db: Session = Depends(get_db)):
             "role": user.role
         }
     }
+
+# ==========================================
+# ARCHITECT WORKSPACE ENDPOINTS (MySQL)
+# ==========================================
+
+@app.get("/api/auth/me", response_model=ArchitectProfileResponse)
+def get_current_architect_profile(
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Returns the authenticated architect's profile information and project statistics.
+    """
+    counts = crud.get_user_project_counts(db, current_user.id)
+    return ArchitectProfileResponse(
+        id=current_user.id,
+        email=current_user.email,
+        name=current_user.name,
+        role=current_user.role or "architect",
+        total_projects=counts["total"],
+        in_progress_projects=counts["in_progress"],
+        completed_projects=counts["completed"],
+        created_at=str(current_user.created_at) if current_user.created_at else None
+    )
+
+@app.get("/api/workspace/projects", response_model=List[ProjectSummaryResponse])
+def get_architect_projects(
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Retrieve all projects belonging ONLY to the currently logged-in architect.
+    Supports status filter ('in_progress', 'completed') and text search.
+    """
+    try:
+        return crud.get_user_projects(db, current_user.id, status=status, search=search)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error fetching workspace projects: {str(e)}")
+
+@app.post("/api/workspace/projects", response_model=ProjectSummaryResponse, status_code=status.HTTP_201_CREATED)
+def create_architect_project(
+    req: ProjectCreateRequest,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Creates a new shelter design project in MySQL under the authenticated architect's account.
+    """
+    try:
+        proj_data = req.model_dump()
+        project = crud.create_user_project(db, current_user.id, proj_data)
+        return crud.shelter_model_to_summary(project, db)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error creating project: {str(e)}")
+
+@app.get("/api/workspace/projects/{project_id}")
+def get_architect_project(
+    project_id: str,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Retrieves a single project by ID, verifying that it belongs to the logged-in architect.
+    One architect cannot view another architect's project.
+    """
+    project = crud.get_shelter_by_id(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.user_id and project.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Access denied: You do not have permission to view this project.")
+
+    db_proj = crud.get_user_project_by_id(db, project_id, current_user.id) or db.query(crud.ShelterModel).filter(crud.ShelterModel.id == project_id).first()
+    summary = crud.shelter_model_to_summary(db_proj, db)
+    latest_sim = crud.get_latest_simulation_by_shelter(db, project_id)
+    sim_data = None
+    if latest_sim:
+        sim_data = {
+            "id": latest_sim.id,
+            "engine_used": latest_sim.engine_used,
+            "mean_indoor_temp": latest_sim.mean_indoor_temp,
+            "min_indoor_temp": latest_sim.min_indoor_temp,
+            "max_indoor_temp": latest_sim.max_indoor_temp,
+            "temp_at_2am": latest_sim.temp_at_2am,
+            "outdoor_temp_at_2am": latest_sim.outdoor_temp_at_2am,
+            "total_heat_loss_kwh": latest_sim.total_heat_loss_kwh,
+            "peak_heat_loss_kw": latest_sim.peak_heat_loss_kw,
+            "total_solar_gain_kwh": latest_sim.total_solar_gain_kwh,
+            "thermal_damping_ratio": latest_sim.thermal_damping_ratio,
+            "thermal_lag_hours": latest_sim.thermal_lag_hours,
+            "comfort_verdict": latest_sim.comfort_verdict,
+            "hourly_data": latest_sim.hourly_data,
+            "heat_loss_breakdown": latest_sim.heat_loss_breakdown,
+            "design_suggestions": latest_sim.design_suggestions
+        }
+    return {
+        "project": summary,
+        "design": project.model_dump(),
+        "latest_simulation": sim_data
+    }
+
+@app.put("/api/workspace/projects/{project_id}", response_model=ProjectSummaryResponse)
+def update_architect_project(
+    project_id: str,
+    req: ProjectUpdateRequest,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Updates an existing project in MySQL, ensuring the logged-in architect owns it.
+    """
+    existing = crud.get_user_project_by_id(db, project_id, current_user.id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Project not found or access denied")
+    try:
+        updated = crud.update_user_project(db, project_id, current_user.id, req.model_dump(exclude_unset=True))
+        return crud.shelter_model_to_summary(updated, db)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error updating project: {str(e)}")
+
+@app.patch("/api/workspace/projects/{project_id}/status", response_model=ProjectSummaryResponse)
+def update_architect_project_status(
+    project_id: str,
+    req: ProjectStatusRequest,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Updates status of a project (e.g. 'in_progress' <-> 'completed') in MySQL.
+    """
+    existing = crud.get_user_project_by_id(db, project_id, current_user.id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Project not found or access denied")
+    if req.status not in ["in_progress", "completed"]:
+        raise HTTPException(status_code=400, detail="Status must be either 'in_progress' or 'completed'")
+    try:
+        updated = crud.update_user_project(db, project_id, current_user.id, {"status": req.status})
+        return crud.shelter_model_to_summary(updated, db)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error updating project status: {str(e)}")
+
+@app.patch("/api/workspace/projects/{project_id}/rename", response_model=ProjectSummaryResponse)
+def rename_architect_project(
+    project_id: str,
+    req: ProjectRenameRequest,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Renames a project in MySQL, ensuring the logged-in architect owns it.
+    """
+    existing = crud.get_user_project_by_id(db, project_id, current_user.id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Project not found or access denied")
+    if not req.name.strip():
+        raise HTTPException(status_code=400, detail="Project name cannot be empty")
+    try:
+        updated = crud.update_user_project(db, project_id, current_user.id, {"name": req.name.strip()})
+        return crud.shelter_model_to_summary(updated, db)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error renaming project: {str(e)}")
+
+@app.delete("/api/workspace/projects/{project_id}")
+def delete_architect_project(
+    project_id: str,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Deletes a project from MySQL after ownership confirmation.
+    """
+    existing = crud.get_user_project_by_id(db, project_id, current_user.id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Project not found or access denied")
+    try:
+        crud.delete_user_project(db, project_id, current_user.id)
+        return {"status": "deleted", "project_id": project_id, "message": "Project successfully deleted."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error deleting project: {str(e)}")
 
 # ==========================================
 # USERS (CRUD in MySQL)
@@ -743,6 +980,50 @@ def list_floorplans(db: Session = Depends(get_db)):
         ]
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error listing floorplans: {str(e)}")
+
+# ==========================================
+# PERSONAL USER DASHBOARD (MySQL)
+# ==========================================
+
+@app.get("/api/user/dashboard")
+def get_user_dashboard(
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Returns the authenticated user's personalised dashboard data:
+    - Profile statistics (total / active / completed projects)
+    - All active (in_progress) projects
+    - All completed projects
+    - Recent project activity (last 10 updated projects across all statuses)
+    """
+    try:
+        counts = crud.get_user_project_counts(db, current_user.id)
+        active_projects = crud.get_user_projects(db, current_user.id, status="in_progress")
+        completed_projects = crud.get_user_projects(db, current_user.id, status="completed")
+        recent_activity = crud.get_user_recent_activity(db, current_user.id, limit=10)
+
+        return {
+            "user": {
+                "id": current_user.id,
+                "name": current_user.name,
+                "email": current_user.email,
+                "role": current_user.role or "architect",
+                "member_since": str(current_user.created_at) if current_user.created_at else None
+            },
+            "statistics": {
+                "total_projects": counts["total"],
+                "active_projects": counts["in_progress"],
+                "completed_projects": counts["completed"],
+                "recent_activity_count": len(recent_activity)
+            },
+            "active_projects": active_projects,
+            "completed_projects": completed_projects,
+            "recent_activity": recent_activity
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Dashboard data error: {str(e)}")
+
 
 @app.get("/api/floorplans/{floorplan_id}")
 def get_floorplan(floorplan_id: str, db: Session = Depends(get_db)):
