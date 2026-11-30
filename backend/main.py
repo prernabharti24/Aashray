@@ -11,6 +11,7 @@ from sqlalchemy import text
 
 from .database import get_db, init_db
 from . import crud
+from .db_models import ShelterModel
 from .auth_utils import generate_session_token, verify_session_token
 from .models import (
     ShelterDesign,
@@ -294,20 +295,40 @@ def get_default_shelter(db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"Database error fetching default shelter: {str(e)}")
 
 @app.get("/api/shelters", response_model=List[ShelterDesign])
-def list_shelters(db: Session = Depends(get_db)):
-    """SELECT all shelter records from MySQL."""
+def list_shelters(
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """SELECT shelter records from MySQL. If authenticated, returns only the user's shelters. If unauthenticated, returns only unowned/demo shelters."""
     try:
-        return crud.get_all_shelters(db)
+        if user:
+            # Authenticated: return only this user's shelters
+            return [crud.shelter_model_to_schema(s) for s in
+                    db.query(ShelterModel).filter(ShelterModel.user_id == user.id).all()]
+        # Unauthenticated: return only unowned/legacy shelters (user_id is NULL)
+        return [crud.shelter_model_to_schema(s) for s in
+                db.query(ShelterModel).filter(ShelterModel.user_id.is_(None)).all()]
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error retrieving shelters: {str(e)}")
 
 @app.get("/api/shelters/{shelter_id}", response_model=ShelterDesign)
-def get_shelter(shelter_id: str, db: Session = Depends(get_db)):
-    """SELECT a single shelter record from MySQL by primary key."""
+def get_shelter(
+    shelter_id: str,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """SELECT a single shelter record from MySQL. Enforces ownership if shelter has an owner."""
     try:
         shelter = crud.get_shelter_by_id(db, shelter_id)
         if not shelter:
             raise HTTPException(status_code=404, detail="Shelter not found")
+        # Ownership check: if shelter has a user_id, only that user can access it
+        if shelter.user_id:
+            if not user or user.id != shelter.user_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Access denied: This shelter belongs to another user."
+                )
         return shelter
     except HTTPException:
         raise
@@ -320,21 +341,34 @@ def create_shelter(
     db: Session = Depends(get_db),
     user = Depends(get_optional_current_user)
 ):
-    """INSERT a new shelter record into MySQL."""
+    """INSERT a new shelter record into MySQL. Associates with authenticated user; never trusts frontend user_id."""
     try:
-        if user and not shelter.user_id:
+        # Always use the authenticated user's ID from the token - never trust frontend user_id
+        if user:
             shelter.user_id = user.id
+        else:
+            shelter.user_id = None  # anonymous / legacy
         return crud.create_shelter(db, shelter)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error creating shelter: {str(e)}")
 
 @app.put("/api/shelters/{shelter_id}", response_model=ShelterDesign)
-def update_shelter(shelter_id: str, patch_data: Dict[str, Any], db: Session = Depends(get_db)):
-    """UPDATE an existing shelter record in MySQL (PUT)."""
+def update_shelter(
+    shelter_id: str,
+    patch_data: Dict[str, Any],
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """UPDATE an existing shelter record in MySQL (PUT). Enforces ownership."""
     try:
-        updated = crud.update_shelter(db, shelter_id, patch_data)
-        if not updated:
+        shelter_model = db.query(ShelterModel).filter(ShelterModel.id == shelter_id).first()
+        if not shelter_model:
             raise HTTPException(status_code=404, detail="Shelter not found for update")
+        if shelter_model.user_id and (not user or user.id != shelter_model.user_id):
+            raise HTTPException(status_code=403, detail="Access denied: You do not own this shelter.")
+        # Strip user_id from patch_data to prevent ownership hijacking
+        patch_data.pop("user_id", None)
+        updated = crud.update_shelter(db, shelter_id, patch_data)
         return updated
     except HTTPException:
         raise
@@ -342,12 +376,21 @@ def update_shelter(shelter_id: str, patch_data: Dict[str, Any], db: Session = De
         raise HTTPException(status_code=500, detail=f"Database error updating shelter: {str(e)}")
 
 @app.patch("/api/shelters/{shelter_id}", response_model=ShelterDesign)
-def patch_shelter(shelter_id: str, patch_data: Dict[str, Any], db: Session = Depends(get_db)):
-    """Partially UPDATE an existing shelter record in MySQL (PATCH)."""
+def patch_shelter(
+    shelter_id: str,
+    patch_data: Dict[str, Any],
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """Partially UPDATE an existing shelter record in MySQL (PATCH). Enforces ownership."""
     try:
-        updated = crud.update_shelter(db, shelter_id, patch_data)
-        if not updated:
+        shelter_model = db.query(ShelterModel).filter(ShelterModel.id == shelter_id).first()
+        if not shelter_model:
             raise HTTPException(status_code=404, detail="Shelter not found for update")
+        if shelter_model.user_id and (not user or user.id != shelter_model.user_id):
+            raise HTTPException(status_code=403, detail="Access denied: You do not own this shelter.")
+        patch_data.pop("user_id", None)
+        updated = crud.update_shelter(db, shelter_id, patch_data)
         return updated
     except HTTPException:
         raise
@@ -355,9 +398,18 @@ def patch_shelter(shelter_id: str, patch_data: Dict[str, Any], db: Session = Dep
         raise HTTPException(status_code=500, detail=f"Database error updating shelter: {str(e)}")
 
 @app.delete("/api/shelters/{shelter_id}")
-def delete_shelter(shelter_id: str, db: Session = Depends(get_db)):
-    """DELETE a shelter record and its associated simulations/reports from MySQL."""
+def delete_shelter(
+    shelter_id: str,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """DELETE a shelter record and its associated simulations/reports from MySQL. Enforces ownership."""
     try:
+        shelter_model = db.query(ShelterModel).filter(ShelterModel.id == shelter_id).first()
+        if not shelter_model:
+            raise HTTPException(status_code=404, detail="Shelter not found for deletion")
+        if shelter_model.user_id and (not user or user.id != shelter_model.user_id):
+            raise HTTPException(status_code=403, detail="Access denied: You do not own this shelter.")
         success = crud.delete_shelter(db, shelter_id)
         if not success:
             raise HTTPException(status_code=404, detail="Shelter not found for deletion")
@@ -378,8 +430,21 @@ def run_simulation(
     user = Depends(get_optional_current_user)
 ):
     try:
-        if user and not req.design.user_id:
+        # Always use authenticated user's ID from token - never trust frontend user_id
+        if user:
             req.design.user_id = user.id
+        else:
+            req.design.user_id = None
+
+        # Check ownership if shelter already exists
+        existing_shelter = db.query(ShelterModel).filter(ShelterModel.id == req.design.id).first()
+        if existing_shelter and existing_shelter.user_id:
+            if not user or user.id != existing_shelter.user_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Access denied: This shelter belongs to another user."
+                )
+
         # Save or update shelter design in MySQL
         crud.create_shelter(db, req.design)
 
@@ -394,16 +459,29 @@ def run_simulation(
         crud.save_simulation(db, result, req.design.id)
 
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Simulation error: {str(e)}")
 
 @app.get("/api/simulations/{sim_id}")
-def get_simulation(sim_id: str, db: Session = Depends(get_db)):
-    """SELECT simulation result from MySQL."""
+def get_simulation(
+    sim_id: str,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """SELECT simulation result from MySQL. Validates access through associated shelter."""
     try:
         sim = crud.get_simulation_by_id(db, sim_id)
         if not sim:
             raise HTTPException(status_code=404, detail="Simulation not found")
+        
+        # Verify access through associated shelter
+        shelter = db.query(ShelterModel).filter(ShelterModel.id == sim.shelter_id).first()
+        if shelter and shelter.user_id:
+            if not user or user.id != shelter.user_id:
+                raise HTTPException(status_code=403, detail="Access denied: You do not own the shelter for this simulation.")
+
         return {
             "id": sim.id,
             "shelter_id": sim.shelter_id,
@@ -423,9 +501,22 @@ def get_simulation(sim_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"Database error retrieving simulation: {str(e)}")
 
 @app.delete("/api/simulations/{sim_id}")
-def delete_simulation(sim_id: str, db: Session = Depends(get_db)):
-    """DELETE simulation result from MySQL."""
+def delete_simulation(
+    sim_id: str,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """DELETE simulation result from MySQL. Validates access through associated shelter."""
     try:
+        sim = crud.get_simulation_by_id(db, sim_id)
+        if not sim:
+            raise HTTPException(status_code=404, detail="Simulation not found for deletion")
+
+        shelter = db.query(ShelterModel).filter(ShelterModel.id == sim.shelter_id).first()
+        if shelter and shelter.user_id:
+            if not user or user.id != shelter.user_id:
+                raise HTTPException(status_code=403, detail="Access denied: You do not own the shelter for this simulation.")
+
         success = crud.delete_simulation(db, sim_id)
         if not success:
             raise HTTPException(status_code=404, detail="Simulation not found for deletion")
@@ -436,23 +527,52 @@ def delete_simulation(sim_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"Database error deleting simulation: {str(e)}")
 
 @app.post("/api/recommend", response_model=ComparisonResponse)
-def get_recommendation(design: ShelterDesign, db: Session = Depends(get_db)):
+def get_recommendation(
+    design: ShelterDesign,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
     try:
+        if user:
+            design.user_id = user.id
+
+        existing = db.query(ShelterModel).filter(ShelterModel.id == design.id).first()
+        if existing and existing.user_id:
+            if not user or user.id != existing.user_id:
+                raise HTTPException(status_code=403, detail="Access denied: You do not own this shelter.")
+
         # Save base shelter design in MySQL
         crud.create_shelter(db, design)
 
         comparison = manager.generate_recommendation(design, db=db)
 
+        if user:
+            comparison.recommended_design.user_id = user.id
+
         # Save recommended shelter design in MySQL
         crud.create_shelter(db, comparison.recommended_design)
 
         return comparison
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Recommendation error: {str(e)}")
 
 @app.post("/api/report", response_model=DesignReport)
-def generate_report(design: ShelterDesign, db: Session = Depends(get_db)):
+def generate_report(
+    design: ShelterDesign,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
     try:
+        if user:
+            design.user_id = user.id
+
+        existing = db.query(ShelterModel).filter(ShelterModel.id == design.id).first()
+        if existing and existing.user_id:
+            if not user or user.id != existing.user_id:
+                raise HTTPException(status_code=403, detail="Access denied: You do not own this shelter.")
+
         # Save shelter design in MySQL
         crud.create_shelter(db, design)
 
@@ -462,16 +582,28 @@ def generate_report(design: ShelterDesign, db: Session = Depends(get_db)):
         crud.save_report(db, report, design.id)
 
         return report
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Report generation error: {str(e)}")
 
 @app.get("/api/reports/{report_id}")
-def get_report(report_id: str, db: Session = Depends(get_db)):
-    """SELECT design report from MySQL."""
+def get_report(
+    report_id: str,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """SELECT design report from MySQL. Validates access through associated shelter."""
     try:
         report = crud.get_report_by_id(db, report_id)
         if not report:
             raise HTTPException(status_code=404, detail="Report not found")
+
+        shelter = db.query(ShelterModel).filter(ShelterModel.id == report.shelter_id).first()
+        if shelter and shelter.user_id:
+            if not user or user.id != shelter.user_id:
+                raise HTTPException(status_code=403, detail="Access denied: You do not own the shelter for this report.")
+
         return {
             "id": report.id,
             "shelter_id": report.shelter_id,
@@ -486,9 +618,22 @@ def get_report(report_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"Database error retrieving report: {str(e)}")
 
 @app.delete("/api/reports/{report_id}")
-def delete_report(report_id: str, db: Session = Depends(get_db)):
-    """DELETE design report from MySQL."""
+def delete_report(
+    report_id: str,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """DELETE design report from MySQL. Validates access through associated shelter."""
     try:
+        report = crud.get_report_by_id(db, report_id)
+        if not report:
+            raise HTTPException(status_code=404, detail="Report not found for deletion")
+
+        shelter = db.query(ShelterModel).filter(ShelterModel.id == report.shelter_id).first()
+        if shelter and shelter.user_id:
+            if not user or user.id != shelter.user_id:
+                raise HTTPException(status_code=403, detail="Access denied: You do not own the shelter for this report.")
+
         success = crud.delete_report(db, report_id)
         if not success:
             raise HTTPException(status_code=404, detail="Report not found for deletion")
@@ -661,7 +806,7 @@ def get_architect_project(
     if project.user_id and project.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Access denied: You do not have permission to view this project.")
 
-    db_proj = crud.get_user_project_by_id(db, project_id, current_user.id) or db.query(crud.ShelterModel).filter(crud.ShelterModel.id == project_id).first()
+    db_proj = crud.get_user_project_by_id(db, project_id, current_user.id) or db.query(ShelterModel).filter(ShelterModel.id == project_id).first()
     summary = crud.shelter_model_to_summary(db_proj, db)
     latest_sim = crud.get_latest_simulation_by_shelter(db, project_id)
     sim_data = None
@@ -879,13 +1024,16 @@ async def analyze_floorplan(
     reference_pixel_span: Optional[float] = Form(None),
     scale_ratio: Optional[str] = Form(None),
     ceiling_height_m: Optional[float] = Form(2.8),
-    db: Session = Depends(get_db)
+    shelter_id: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
 ):
     """
     Accepts PNG, JPG, JPEG, or PDF floor plans.
     Uses OpenCV and deterministic Computer Vision (no AI/ML models).
     Extracts structural walls, architectural envelope, and pixel dimensions.
     Calibrates to real-world meters proportionally upon user reference or scale.
+    Associates with the given shelter_id (must be owned by authenticated user).
     Persists analysis record into MySQL.
     """
     allowed_extensions = ('.png', '.jpg', '.jpeg', '.pdf')
@@ -895,6 +1043,16 @@ async def analyze_floorplan(
             status_code=400,
             detail="Unsupported file format. Please upload PNG, JPG, JPEG, or PDF floor plans."
         )
+
+    # Validate shelter ownership if shelter_id provided
+    if shelter_id:
+        shelter_model = db.query(ShelterModel).filter(ShelterModel.id == shelter_id).first()
+        if shelter_model and shelter_model.user_id:
+            if not user or user.id != shelter_model.user_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Access denied: This shelter belongs to another user."
+                )
 
     try:
         file_bytes = await file.read()
@@ -912,6 +1070,7 @@ async def analyze_floorplan(
         # Persist floor plan analysis to MySQL database
         fp_record = crud.create_floorplan(db, {
             "filename": filename,
+            "shelter_id": shelter_id,
             "image_width_px": analysis.get("image_width"),
             "image_height_px": analysis.get("image_height"),
             "detected_pixel_length": analysis.get("pixel_length"),
@@ -924,19 +1083,72 @@ async def analyze_floorplan(
             "reference_measurement_m": reference_length_m
         })
         analysis["floorplan_id"] = fp_record.id
+        analysis["shelter_id"] = shelter_id
 
         return analysis
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Floor plan processing error: {str(e)}")
 
+@app.get("/api/shelters/{shelter_id}/floorplans")
+def get_shelter_floorplans(
+    shelter_id: str,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """SELECT all floor plan records for a specific shelter (revisions). Enforces ownership."""
+    shelter = db.query(ShelterModel).filter(ShelterModel.id == shelter_id).first()
+    if not shelter:
+        raise HTTPException(status_code=404, detail="Shelter not found")
+    if shelter.user_id:
+        if not user or user.id != shelter.user_id:
+            raise HTTPException(status_code=403, detail="Access denied: You do not own this shelter.")
+    
+    fps = crud.get_floorplans_by_shelter_id(db, shelter_id)
+    return [
+        {
+            "id": fp.id,
+            "shelter_id": fp.shelter_id,
+            "filename": fp.filename,
+            "detected_pixel_length": fp.detected_pixel_length,
+            "detected_pixel_width": fp.detected_pixel_width,
+            "calibrated_length_m": fp.calibrated_length_m,
+            "calibrated_width_m": fp.calibrated_width_m,
+            "ceiling_height_m": fp.ceiling_height_m,
+            "user_corrected_length_m": fp.user_corrected_length_m,
+            "user_corrected_width_m": fp.user_corrected_width_m,
+            "user_corrected_height_m": fp.user_corrected_height_m,
+            "detection_status": fp.detection_status,
+            "scale_ratio": fp.scale_ratio,
+            "created_at": str(fp.created_at)
+        }
+        for fp in fps
+    ]
+
 @app.post("/api/floorplan/save-measurements")
-def save_floorplan_measurements(req: FloorPlanSaveRequest, db: Session = Depends(get_db)):
+def save_floorplan_measurements(
+    req: FloorPlanSaveRequest,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
     """
     Updates MySQL floor plan record with user-corrected length, width, and ceiling height.
+    Enforces ownership through associated shelter.
     """
     try:
+        fp = crud.get_floorplan_by_id(db, req.floorplan_id)
+        if not fp:
+            raise HTTPException(status_code=404, detail="Floor plan record not found in MySQL")
+
+        if fp.shelter_id:
+            shelter = db.query(ShelterModel).filter(ShelterModel.id == fp.shelter_id).first()
+            if shelter and shelter.user_id:
+                if not user or user.id != shelter.user_id:
+                    raise HTTPException(status_code=403, detail="Access denied: You do not own the shelter for this floor plan.")
+
         data = {
             "user_corrected_length_m": req.user_corrected_length_m,
             "user_corrected_width_m": req.user_corrected_width_m,
@@ -945,11 +1157,10 @@ def save_floorplan_measurements(req: FloorPlanSaveRequest, db: Session = Depends
             "detection_status": "user_confirmed"
         }
         updated = crud.update_floorplan(db, req.floorplan_id, data)
-        if not updated:
-            raise HTTPException(status_code=404, detail="Floor plan record not found in MySQL")
         return {
             "status": "saved",
             "floorplan_id": updated.id,
+            "shelter_id": updated.shelter_id,
             "user_corrected_length_m": updated.user_corrected_length_m,
             "user_corrected_width_m": updated.user_corrected_width_m,
             "ceiling_height_m": updated.ceiling_height_m
@@ -960,13 +1171,25 @@ def save_floorplan_measurements(req: FloorPlanSaveRequest, db: Session = Depends
         raise HTTPException(status_code=500, detail=f"Database error saving measurements: {str(e)}")
 
 @app.get("/api/floorplans")
-def list_floorplans(db: Session = Depends(get_db)):
-    """SELECT all floor plan records from MySQL."""
+def list_floorplans(
+    shelter_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """SELECT floor plan records from MySQL. Optional shelter_id filter with ownership check."""
     try:
-        rows = crud.list_floorplans(db)
+        query = db.query(crud.FloorPlanModel)
+        if shelter_id:
+            shelter = db.query(ShelterModel).filter(ShelterModel.id == shelter_id).first()
+            if shelter and shelter.user_id:
+                if not user or user.id != shelter.user_id:
+                    raise HTTPException(status_code=403, detail="Access denied: You do not own this shelter.")
+            query = query.filter(crud.FloorPlanModel.shelter_id == shelter_id)
+        rows = query.order_by(crud.FloorPlanModel.created_at.desc()).all()
         return [
             {
                 "id": r.id,
+                "shelter_id": r.shelter_id,
                 "filename": r.filename,
                 "detected_pixel_length": r.detected_pixel_length,
                 "detected_pixel_width": r.detected_pixel_width,
@@ -978,6 +1201,8 @@ def list_floorplans(db: Session = Depends(get_db)):
             }
             for r in rows
         ]
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error listing floorplans: {str(e)}")
 
@@ -1026,14 +1251,24 @@ def get_user_dashboard(
 
 
 @app.get("/api/floorplans/{floorplan_id}")
-def get_floorplan(floorplan_id: str, db: Session = Depends(get_db)):
-    """SELECT a single floor plan record from MySQL."""
+def get_floorplan(
+    floorplan_id: str,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user)
+):
+    """SELECT a single floor plan record from MySQL. Enforces ownership through associated shelter."""
     try:
         fp = crud.get_floorplan_by_id(db, floorplan_id)
         if not fp:
             raise HTTPException(status_code=404, detail="Floor plan record not found")
+        if fp.shelter_id:
+            shelter = db.query(ShelterModel).filter(ShelterModel.id == fp.shelter_id).first()
+            if shelter and shelter.user_id:
+                if not user or user.id != shelter.user_id:
+                    raise HTTPException(status_code=403, detail="Access denied: You do not own the shelter for this floor plan.")
         return {
             "id": fp.id,
+            "shelter_id": fp.shelter_id,
             "filename": fp.filename,
             "detected_pixel_length": fp.detected_pixel_length,
             "detected_pixel_width": fp.detected_pixel_width,

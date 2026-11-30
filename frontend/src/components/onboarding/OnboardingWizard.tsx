@@ -440,16 +440,23 @@ export const OnboardingWizard: React.FC = () => {
         file,
         refM,
         undefined,
-        scale
+        scale,
+        undefined,
+        currentDesign?.id
       );
       setFloorPlanAnalysis(result);
       if (result.has_dimensions && result.length_m && result.width_m) {
         // Automatically populate existing Length and Width fields
         updateDesign({
           length_m: result.length_m,
-          width_m: result.width_m
+          width_m: result.width_m,
+          floorplan_id: result.floorplan_id
         });
         setDimensionsApplied(true);
+      } else if (result.floorplan_id) {
+        updateDesign({
+          floorplan_id: result.floorplan_id
+        });
       }
     } catch (err: any) {
       console.error('Floor plan analysis error:', err);

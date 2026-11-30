@@ -76,7 +76,6 @@ class ShelterModel(Base):
     window_height_m = Column(Float, nullable=False)
     glazing_id = Column(String(50), ForeignKey("materials.id"), nullable=False)
     advanced_settings = Column(JSON, nullable=True)
-    floorplan_id = Column(String(100), ForeignKey("floorplans.id", ondelete="SET NULL"), nullable=True)
     status = Column(String(50), default="in_progress")  # 'in_progress', 'completed'
     redesigned_config = Column(JSON, nullable=True)
     last_active_step = Column(String(50), default="design")
@@ -91,8 +90,8 @@ class ShelterModel(Base):
     roof_material = relationship("MaterialModel", foreign_keys=[roof_material_id])
     insulation_material = relationship("MaterialModel", foreign_keys=[insulation_id])
     glazing_material = relationship("MaterialModel", foreign_keys=[glazing_id])
-    floorplan = relationship("FloorPlanModel", foreign_keys=[floorplan_id])
 
+    floorplans = relationship("FloorPlanModel", back_populates="shelter", cascade="all, delete-orphan", foreign_keys="FloorPlanModel.shelter_id")
     simulations = relationship("SimulationModel", back_populates="shelter", cascade="all, delete-orphan")
     reports = relationship("DesignReportModel", back_populates="shelter", cascade="all, delete-orphan")
 
@@ -157,6 +156,7 @@ class FloorPlanModel(Base):
     id = Column(String(100), primary_key=True, index=True)
     filename = Column(String(255), nullable=False)
     file_path = Column(String(500), nullable=True)
+    shelter_id = Column(String(100), ForeignKey("shelters.id", ondelete="CASCADE"), nullable=True, index=True)
     image_width_px = Column(Integer, nullable=True)
     image_height_px = Column(Integer, nullable=True)
     detected_pixel_length = Column(Float, nullable=True)
@@ -172,3 +172,6 @@ class FloorPlanModel(Base):
     reference_measurement_m = Column(Float, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    # Relationships
+    shelter = relationship("ShelterModel", back_populates="floorplans", foreign_keys=[shelter_id])

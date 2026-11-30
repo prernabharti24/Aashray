@@ -143,6 +143,7 @@ class FloorPlanAnalysisResponse(BaseModel):
     image_height: int = 0
     outer_box: Optional[Dict[str, int]] = None
     floorplan_id: Optional[str] = None
+    shelter_id: Optional[str] = None
 
 
 class FloorPlanSaveRequest(BaseModel):

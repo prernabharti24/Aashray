@@ -84,6 +84,20 @@ export const DEFAULT_CLIMATES: Climate[] = [
     hourly_wind_speed: [2.0, 1.8, 1.8, 1.5, 1.8, 2.2, 2.8, 3.5, 4.0, 4.5, 4.8, 5.0, 4.8, 4.2, 3.8, 3.2, 2.8, 2.5, 2.2, 2.0, 2.0, 2.0, 2.0, 2.0],
     ground_temp: 8.0,
     recommended_focus: "Moisture barrier with local bamboo-timber hybrid walls, insulated sloping roof."
+  },
+  {
+    id: "bhopal",
+    name: "Bhopal (Composite / Central Plateau)",
+    region: "Madhya Pradesh, Central India",
+    altitude_m: 527,
+    description: "Central plateau climate with warm dry summers, mild winters (no snowfall), and July-August monsoon precipitation.",
+    latitude: 23.25,
+    design_day: "Composite Assessment",
+    hourly_outdoor_temp: [12.0, 11.2, 10.5, 9.8, 9.5, 10.2, 12.5, 16.0, 19.5, 22.5, 24.5, 25.5, 25.0, 24.0, 22.5, 20.0, 17.5, 15.5, 14.5, 13.8, 13.2, 12.8, 12.5, 12.2],
+    hourly_solar_irradiance: [0, 0, 0, 0, 0, 0, 70, 290, 530, 720, 840, 890, 860, 750, 570, 340, 100, 0, 0, 0, 0, 0, 0, 0],
+    hourly_wind_speed: [2.0, 1.8, 1.5, 1.5, 1.8, 2.2, 2.8, 3.2, 3.8, 4.2, 4.5, 4.6, 4.5, 4.0, 3.5, 3.0, 2.6, 2.4, 2.2, 2.0, 2.0, 2.0, 2.0, 2.0],
+    ground_temp: 20.0,
+    recommended_focus: "High thermal mass earth walls (Adobe/CSEB) for daytime damping, shaded south overhangs, night cross-ventilation."
   }
 ];
 
@@ -420,7 +434,8 @@ export async function analyzeFloorPlanApi(
   referenceLengthM?: number,
   referencePixelSpan?: number,
   scaleRatio?: string,
-  ceilingHeightM?: number
+  ceilingHeightM?: number,
+  shelterId?: string
 ): Promise<FloorPlanAnalysisResponse> {
   const formData = new FormData();
   formData.append("file", file);
@@ -436,6 +451,10 @@ export async function analyzeFloorPlanApi(
   if (ceilingHeightM !== undefined && ceilingHeightM !== null) {
     formData.append("ceiling_height_m", ceilingHeightM.toString());
   }
+  // Associate floorplan with the current shelter for proper ownership tracking
+  if (shelterId) {
+    formData.append("shelter_id", shelterId);
+  }
 
   const endpoints = [`${API_BASE}/floorplan/analyze`, 'http://127.0.0.1:8000/api/floorplan/analyze'];
   let lastError: any = null;
@@ -444,6 +463,7 @@ export async function analyzeFloorPlanApi(
     try {
       const res = await fetch(url, {
         method: "POST",
+        headers: getAuthOnlyHeaders(), // auth but no Content-Type (multipart auto-sets it)
         body: formData
       });
 
@@ -488,6 +508,19 @@ export async function saveFloorPlanMeasurementsApi(
     if (res.ok) return await res.json();
   } catch (e) {
     console.warn("Error saving floor plan measurements to MySQL", e);
+  }
+}
+
+export async function fetchShelterFloorplansApi(shelterId: string): Promise<any[]> {
+  try {
+    const res = await fetch(`${API_BASE}/shelters/${shelterId}/floorplans`, {
+      headers: getAuthHeaders(),
+    });
+    if (res.ok) return await res.json();
+    return [];
+  } catch (e) {
+    console.warn("Error fetching shelter floor plans from MySQL", e);
+    return [];
   }
 }
 
@@ -802,6 +835,16 @@ export function getAuthHeaders(): HeadersInit {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+// Auth-only headers for multipart/form-data requests (no Content-Type override)
+export function getAuthOnlyHeaders(): HeadersInit {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {};
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }

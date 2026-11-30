@@ -249,6 +249,7 @@ export interface FloorPlanAnalysisResponse {
   pixel_length?: number;
   pixel_width?: number;
   floorplan_id?: string;
+  shelter_id?: string;
   detected_unit?: string;
   detected_scale?: string;
   confidence: number;
@@ -264,4 +265,19 @@ export interface FloorPlanAnalysisResponse {
     width: number;
     height: number;
   };
+}
+
+export interface FloorPlanRecord {
+  id: string;
+  shelter_id?: string;
+  filename: string;
+  calibrated_length_m?: number;
+  calibrated_width_m?: number;
+  ceiling_height_m?: number;
+  user_corrected_length_m?: number;
+  user_corrected_width_m?: number;
+  user_corrected_height_m?: number;
+  detection_status?: string;
+  scale_ratio?: string;
+  created_at?: string;
 }

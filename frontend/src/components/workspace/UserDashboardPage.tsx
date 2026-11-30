@@ -20,7 +20,6 @@ import {
 } from 'lucide-react';
 import {
   fetchUserDashboardApi,
-  fetchArchitectProjectsApi,
   updateArchitectProjectStatusApi,
   deleteArchitectProjectApi,
   type UserDashboardData
