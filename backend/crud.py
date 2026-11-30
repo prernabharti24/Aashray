@@ -242,7 +242,6 @@ def shelter_model_to_schema(model: ShelterModel) -> ShelterDesign:
         window_height_m=model.window_height_m,
         glazing_id=model.glazing_id,
         advanced_settings=AdvancedSettings(**adv) if adv else AdvancedSettings(),
-        floorplan_id=model.floorplan_id,
         status=model.status or "in_progress",
         redesigned_config=model.redesigned_config,
         last_active_step=model.last_active_step or "design",
@@ -260,6 +259,8 @@ def shelter_model_to_summary(model: ShelterModel, db: Session) -> Dict[str, Any]
 
     # Look up latest simulation if any
     latest_sim = get_latest_simulation_by_shelter(db, model.id)
+    # Look up latest associated floorplan if any
+    latest_fp = db.query(FloorPlanModel).filter(FloorPlanModel.shelter_id == model.id).order_by(FloorPlanModel.created_at.desc()).first()
 
     summary = {
         "id": model.id,
@@ -285,7 +286,7 @@ def shelter_model_to_summary(model: ShelterModel, db: Session) -> Dict[str, Any]
         "glazing_id": model.glazing_id,
         "glazing_name": glaz.name if glaz else model.glazing_id,
         "advanced_settings": model.advanced_settings,
-        "floorplan_id": model.floorplan_id,
+        "floorplan_id": latest_fp.id if latest_fp else None,
         "status": model.status or "in_progress",
         "redesigned_config": model.redesigned_config,
         "last_active_step": model.last_active_step or "design",
@@ -369,7 +370,6 @@ def create_shelter(db: Session, shelter: ShelterDesign, is_default: bool = False
         window_height_m=shelter.window_height_m,
         glazing_id=shelter.glazing_id,
         advanced_settings=adv_dict,
-        floorplan_id=shelter.floorplan_id,
         status=shelter.status or "in_progress",
         redesigned_config=shelter.redesigned_config,
         last_active_step=shelter.last_active_step or "design",
@@ -385,8 +385,10 @@ def update_shelter(db: Session, shelter_id: str, patch_data: Dict[str, Any]) -> 
     if not model:
         return None
     for k, v in patch_data.items():
-        if k == "advanced_settings":
-            model.advanced_settings = v
+        if k in ("advanced_settings", "floorplan_id"):
+            if k == "advanced_settings":
+                model.advanced_settings = v
+            # ignore floorplan_id as relationship is now floorplans.shelter_id
         elif hasattr(model, k):
             setattr(model, k, v)
     db.commit()
@@ -460,7 +462,6 @@ def create_user_project(
         window_height_m=float(data.get("window_height_m", 1.0)),
         glazing_id=data.get("glazing_id", "double_low_e"),
         advanced_settings=adv_dict,
-        floorplan_id=data.get("floorplan_id"),
         status=data.get("status", "in_progress"),
         redesigned_config=data.get("redesigned_config"),
         last_active_step=data.get("last_active_step", "design"),
@@ -680,6 +681,7 @@ def create_floorplan(db: Session, data: Dict[str, Any]) -> FloorPlanModel:
     fp = FloorPlanModel(
         id=data.get("id") or f"fp_{uuid.uuid4().hex[:12]}",
         filename=data["filename"],
+        shelter_id=data.get("shelter_id"),
         file_path=data.get("file_path"),
         image_width_px=data.get("image_width_px"),
         image_height_px=data.get("image_height_px"),
@@ -702,6 +704,9 @@ def create_floorplan(db: Session, data: Dict[str, Any]) -> FloorPlanModel:
 
 def get_floorplan_by_id(db: Session, floorplan_id: str) -> Optional[FloorPlanModel]:
     return db.query(FloorPlanModel).filter(FloorPlanModel.id == floorplan_id).first()
+
+def get_floorplans_by_shelter_id(db: Session, shelter_id: str) -> List[FloorPlanModel]:
+    return db.query(FloorPlanModel).filter(FloorPlanModel.shelter_id == shelter_id).order_by(FloorPlanModel.created_at.desc()).all()
 
 def update_floorplan(db: Session, floorplan_id: str, data: Dict[str, Any]) -> Optional[FloorPlanModel]:
     fp = db.query(FloorPlanModel).filter(FloorPlanModel.id == floorplan_id).first()

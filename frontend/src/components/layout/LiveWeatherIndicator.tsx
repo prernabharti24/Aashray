@@ -111,6 +111,13 @@ const CLIMATE_COORDS: Record<string, FallbackClimateInfo> = {
     lat: 25.5788,
     lon: 91.8933,
   },
+  bhopal: {
+    city: 'Bhopal',
+    state: 'Madhya Pradesh',
+    region: 'Central Plateau, India',
+    lat: 23.2599,
+    lon: 77.4126,
+  },
 };
 
 function formatStateAbbr(state: string): string {

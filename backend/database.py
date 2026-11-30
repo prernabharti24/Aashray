@@ -86,23 +86,87 @@ def init_db():
                 conn.execute(text("ALTER TABLE shelters ADD COLUMN status VARCHAR(50) NOT NULL DEFAULT 'in_progress'"))
                 conn.commit()
 
-            # 4. shelters.floorplan_id
-            res_fp = conn.execute(text("SHOW COLUMNS FROM shelters LIKE 'floorplan_id'")).fetchone()
-            if not res_fp:
-                conn.execute(text("ALTER TABLE shelters ADD COLUMN floorplan_id VARCHAR(100) NULL"))
-                conn.commit()
-
-            # 5. shelters.redesigned_config
+            # 4. shelters.redesigned_config
             res_redesign = conn.execute(text("SHOW COLUMNS FROM shelters LIKE 'redesigned_config'")).fetchone()
             if not res_redesign:
                 conn.execute(text("ALTER TABLE shelters ADD COLUMN redesigned_config JSON NULL"))
                 conn.commit()
 
-            # 6. shelters.last_active_step
+            # 5. shelters.last_active_step
             res_step = conn.execute(text("SHOW COLUMNS FROM shelters LIKE 'last_active_step'")).fetchone()
             if not res_step:
                 conn.execute(text("ALTER TABLE shelters ADD COLUMN last_active_step VARCHAR(50) DEFAULT 'design'"))
                 conn.commit()
+
+            # 6. floorplans.shelter_id (1:N: shelter has multiple floorplans)
+            res_fp_shelter = conn.execute(text("SHOW COLUMNS FROM floorplans LIKE 'shelter_id'")).fetchone()
+            if not res_fp_shelter:
+                conn.execute(text("ALTER TABLE floorplans ADD COLUMN shelter_id VARCHAR(100) NULL"))
+                conn.commit()
+
+            try:
+                fk_fp_shelter = conn.execute(text(
+                    "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'floorplans' "
+                    "AND CONSTRAINT_NAME = 'fk_floorplans_shelter_id' AND CONSTRAINT_TYPE = 'FOREIGN KEY'"
+                )).fetchone()
+                if not fk_fp_shelter:
+                    conn.execute(text(
+                        "ALTER TABLE floorplans ADD CONSTRAINT fk_floorplans_shelter_id "
+                        "FOREIGN KEY (shelter_id) REFERENCES shelters(id) ON DELETE CASCADE"
+                    ))
+                    conn.commit()
+            except Exception:
+                pass
+
+            try:
+                idx_fp_shelter = conn.execute(text(
+                    "SELECT INDEX_NAME FROM information_schema.STATISTICS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'floorplans' AND INDEX_NAME = 'idx_floorplans_shelter_id'"
+                )).fetchone()
+                if not idx_fp_shelter:
+                    conn.execute(text("CREATE INDEX idx_floorplans_shelter_id ON floorplans (shelter_id)"))
+                    conn.commit()
+            except Exception:
+                pass
+
+            # 7. Drop redundant shelters.floorplan_id FK and column
+            try:
+                fk_fp = conn.execute(text(
+                    "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'shelters' "
+                    "AND CONSTRAINT_NAME = 'fk_shelters_floorplan_id' AND CONSTRAINT_TYPE = 'FOREIGN KEY'"
+                )).fetchone()
+                if fk_fp:
+                    conn.execute(text("ALTER TABLE shelters DROP FOREIGN KEY fk_shelters_floorplan_id"))
+                    conn.commit()
+            except Exception:
+                pass
+
+            try:
+                res_fp_col = conn.execute(text("SHOW COLUMNS FROM shelters LIKE 'floorplan_id'")).fetchone()
+                if res_fp_col:
+                    conn.execute(text("ALTER TABLE shelters DROP COLUMN floorplan_id"))
+                    conn.commit()
+            except Exception:
+                pass
+
+            # 8. FK constraint for shelters.user_id
+            try:
+                fk_user = conn.execute(text(
+                    "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'shelters' "
+                    "AND CONSTRAINT_NAME = 'fk_shelters_user_id' AND CONSTRAINT_TYPE = 'FOREIGN KEY'"
+                )).fetchone()
+                if not fk_user:
+                    conn.execute(text(
+                        "ALTER TABLE shelters ADD CONSTRAINT fk_shelters_user_id "
+                        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL"
+                    ))
+                    conn.commit()
+            except Exception:
+                pass
+
     except Exception as e:
         # Table might not exist yet or alter failed; non-fatal
         pass
