@@ -43,6 +43,9 @@ class HourlyPoint(BaseModel):
     solar_irradiance: float
     solar_gain_w: float
     heat_loss_w: float
+    relative_humidity: Optional[float] = None
+    wind_speed: Optional[float] = None
+    wind_direction: Optional[float] = None
     is_sunset: bool = False
     is_2am: bool = False
     is_sunrise: bool = False
@@ -65,6 +68,7 @@ class SimulationRequest(BaseModel):
     initial_temp_c: Optional[float] = None
     engine_type: str = "reduced_order"
     duration_hours: int = 24
+    climate_override: Optional[Dict[str, Any]] = None
 
 class SimulationResult(BaseModel):
     design_id: str
@@ -86,6 +90,8 @@ class SimulationResult(BaseModel):
     hourly_data: List[HourlyPoint]
     heat_loss_breakdown: HeatLossBreakdown
     design_suggestions: List[str]
+    weather_provenance: Optional[Dict[str, Any]] = None
+    material_provenance: Optional[Dict[str, Any]] = None
 
 class ComparisonMetric(BaseModel):
     metric: str
@@ -116,7 +122,7 @@ class DesignReport(BaseModel):
     limitations: List[str]
 
 class TemperatureGraphRequest(BaseModel):
-    hourly_data: List[HourlyPoint]
+    hourly_data: List[Dict[str, Any]]
 
 class DetectedAnnotation(BaseModel):
     text: str
@@ -277,6 +283,68 @@ class ArchitectProfileResponse(BaseModel):
     in_progress_projects: int = 0
     completed_projects: int = 0
     created_at: Optional[str] = None
+
+
+class PropertyVerificationRecord(BaseModel):
+    value: Optional[Any] = None
+    unit: str
+    source_name: Optional[str] = None
+    reference: Optional[str] = None
+    test_conditions: Optional[str] = None
+    verification_status: str = "unavailable"  # 'verified' | 'user_verified' | 'datasheet_uploaded' | 'unavailable'
+    verified_by: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class CustomMaterialCreateRequest(BaseModel):
+    id: Optional[str] = None
+    name: str
+    material_type: str  # 'wall' | 'roof' | 'insulation' | 'glazing'
+    material_family: str
+    grade_variant: str
+    moisture_level: Optional[str] = None
+    manufacturing_process: Optional[str] = None
+    is_local_earth: bool = False
+    description: Optional[str] = ""
+    thickness_m: Optional[float] = None
+    conductivity_w_mk: Optional[float] = None
+    density_kg_m3: Optional[float] = None
+    specific_heat_j_kgk: Optional[float] = None
+    thermal_resistance_m2k_w: Optional[float] = None
+    solar_absorptance: Optional[float] = None
+    thermal_absorptance: Optional[float] = None
+    u_value: Optional[float] = None
+    shgc: Optional[float] = None
+    moisture_properties: Optional[Dict[str, Any]] = None
+    structural_strength: Optional[Dict[str, Any]] = None
+    durability_properties: Optional[Dict[str, Any]] = None
+    source_name: Optional[str] = None
+    reference: Optional[str] = None
+    test_conditions: Optional[str] = None
+    property_records: Optional[Dict[str, Any]] = None
+
+
+class MaterialPropertyVerifyRequest(BaseModel):
+    property_name: str
+    value: Any
+    unit: Optional[str] = None
+    source_name: str
+    reference: str
+    test_conditions: str
+    notes: Optional[str] = None
+
+
+class WeatherFetchRequest(BaseModel):
+    location_id: Optional[str] = None
+    location_name: str
+    region: Optional[str] = ""
+    latitude: float
+    longitude: float
+    altitude_m: Optional[float] = None
+    mode: str = "live"  # 'live' | 'historical'
+    date: Optional[str] = None  # YYYY-MM-DD for historical observations
+    save_to_db: bool = True
+
 
 
 

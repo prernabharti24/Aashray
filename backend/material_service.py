@@ -1,0 +1,1317 @@
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+STANDARD_PROPERTY_UNITS: Dict[str, str] = {
+    "thermal_conductivity": "W/mK",
+    "density": "kg/m³",
+    "specific_heat_capacity": "J/kgK",
+    "thermal_resistance": "m²K/W",
+    "thickness": "m",
+    "solar_absorptance": "dimensionless (0-1)",
+    "thermal_absorptance": "dimensionless (0-1)",
+    "moisture_properties": "vapour mu / moisture %",
+    "structural_strength": "MPa",
+    "durability_properties": "qualitative / class",
+}
+
+CORE_THERMAL_FIELDS_BY_TYPE: Dict[str, List[Tuple[str, str]]] = {
+    "wall": [
+        ("conductivity_w_mk", "thermal_conductivity"),
+        ("density_kg_m3", "density"),
+        ("specific_heat_j_kgk", "specific_heat_capacity"),
+        ("thickness_m", "thickness"),
+    ],
+    "roof": [
+        ("conductivity_w_mk", "thermal_conductivity"),
+        ("density_kg_m3", "density"),
+        ("specific_heat_j_kgk", "specific_heat_capacity"),
+        ("thickness_m", "thickness"),
+    ],
+    "insulation": [
+        ("conductivity_w_mk", "thermal_conductivity"),
+        ("thickness_m", "thickness"),
+    ],
+    "glazing": [
+        ("u_value", "thermal_transmittance"),
+        ("shgc", "solar_heat_gain_coefficient"),
+    ],
+}
+
+
+def _rec(
+    value: Any,
+    unit: str,
+    source_name: Optional[str],
+    reference: Optional[str],
+    test_conditions: Optional[str],
+    status: Optional[str] = None,
+    notes: Optional[str] = None,
+) -> Dict[str, Any]:
+    if value is None:
+        return {
+            "value": None,
+            "unit": unit,
+            "source_name": None,
+            "reference": None,
+            "test_conditions": None,
+            "verification_status": "unavailable",
+            "notes": notes or "Verified data unavailable; architect must provide lab/manufacturer value or upload datasheet.",
+        }
+    return {
+        "value": value,
+        "unit": unit,
+        "source_name": source_name,
+        "reference": reference,
+        "test_conditions": test_conditions,
+        "verification_status": status or "verified",
+        "notes": notes,
+    }
+
+
+def _compute_overall_verification_status(records: Dict[str, Dict[str, Any]], material_type: str) -> str:
+    if not records:
+        return "unavailable"
+    core_keys = [prop_key for _, prop_key in CORE_THERMAL_FIELDS_BY_TYPE.get(material_type, [])]
+    statuses = [r.get("verification_status", "unavailable") for r in records.values()]
+    core_statuses = [records.get(k, {}).get("verification_status", "unavailable") for k in core_keys if k in records]
+    if any(s == "unavailable" for s in core_statuses):
+        return "pending_architect_verification"
+    if any(s == "unavailable" for s in statuses):
+        return "partial"
+    return "verified"
+
+
+def _make_material(
+    *,
+    id: str,
+    name: str,
+    category: str,
+    material_type: str,
+    material_family: str,
+    grade_variant: str,
+    moisture_level: str,
+    manufacturing_process: str,
+    is_local_earth: bool,
+    description: str,
+    thickness_m: Optional[float],
+    conductivity_w_mk: Optional[float],
+    density_kg_m3: Optional[float],
+    specific_heat_j_kgk: Optional[float],
+    solar_absorptance: Optional[float],
+    thermal_absorptance: Optional[float],
+    source_name: str,
+    reference: str,
+    test_conditions: str,
+    thermal_mass_rating: Optional[str] = None,
+    u_value_w_m2k: Optional[float] = None,
+    u_reduction_factor: Optional[float] = None,
+    moisture_properties: Optional[Dict[str, Any]] = None,
+    moisture_source: Optional[Tuple[str, str, str]] = None,
+    structural_strength: Optional[Dict[str, Any]] = None,
+    structural_source: Optional[Tuple[str, str, str]] = None,
+    durability_properties: Optional[Dict[str, Any]] = None,
+    durability_source: Optional[Tuple[str, str, str]] = None,
+    thermal_resistance_override: Optional[float] = None,
+    notes_unavailable: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    notes_unavailable = notes_unavailable or {}
+
+    if thermal_resistance_override is not None:
+        r_val = thermal_resistance_override
+    elif thickness_m is not None and conductivity_w_mk is not None and conductivity_w_mk > 0 and thickness_m > 0:
+        r_val = round(thickness_m / conductivity_w_mk, 4)
+    elif thickness_m == 0.0:
+        r_val = 0.0
+    else:
+        r_val = None
+
+    if u_value_w_m2k is None and r_val is not None and r_val > 0 and material_type in ("wall", "roof"):
+        # Standard surface film resistances Rsi=0.13 (wall) / 0.10 (roof), Rse=0.04
+        r_films = 0.17 if material_type == "wall" else 0.14
+        u_value_w_m2k = round(1.0 / (r_val + r_films), 2)
+
+    m_src = moisture_source or (source_name, reference, test_conditions)
+    s_src = structural_source or (source_name, reference, test_conditions)
+    d_src = durability_source or (source_name, reference, test_conditions)
+
+    records: Dict[str, Dict[str, Any]] = {
+        "thermal_conductivity": _rec(
+            conductivity_w_mk, "W/mK", source_name, reference, test_conditions,
+            notes=notes_unavailable.get("thermal_conductivity"),
+        ),
+        "density": _rec(
+            density_kg_m3, "kg/m³", source_name, reference, test_conditions,
+            notes=notes_unavailable.get("density"),
+        ),
+        "specific_heat_capacity": _rec(
+            specific_heat_j_kgk, "J/kgK", source_name, reference, test_conditions,
+            notes=notes_unavailable.get("specific_heat_capacity"),
+        ),
+        "thermal_resistance": _rec(
+            r_val, "m²K/W", source_name,
+            f"Derived R = d/k from {reference}" if thermal_resistance_override is None else reference,
+            test_conditions,
+            notes=notes_unavailable.get("thermal_resistance"),
+        ),
+        "thickness": _rec(
+            thickness_m, "m", source_name, reference, "Nominal assembly/specimen thickness",
+            notes=notes_unavailable.get("thickness"),
+        ),
+        "solar_absorptance": _rec(
+            solar_absorptance, "dimensionless (0-1)",
+            "ASHRAE Handbook / BEE ECBC Surface Optical Reference" if solar_absorptance is not None else None,
+            "ASHRAE Fundamentals Ch. 26 / ECBC Envelope Solar Reflectance Table" if solar_absorptance is not None else None,
+            "Hemispherical solar spectrum (300-2500 nm), weathered unglazed surface" if solar_absorptance is not None else None,
+            notes=notes_unavailable.get("solar_absorptance"),
+        ),
+        "thermal_absorptance": _rec(
+            thermal_absorptance, "dimensionless (0-1)",
+            "ASHRAE Handbook / NIST Emittance Reference" if thermal_absorptance is not None else None,
+            "ASHRAE Fundamentals Longwave Thermal Emittance (5-40 um)" if thermal_absorptance is not None else None,
+            "Room ambient (~300 K) longwave hemispherical emittance" if thermal_absorptance is not None else None,
+            notes=notes_unavailable.get("thermal_absorptance"),
+        ),
+        "moisture_properties": _rec(
+            moisture_properties, "vapour mu / MC %", m_src[0], m_src[1], m_src[2],
+            notes=notes_unavailable.get("moisture_properties"),
+        ),
+        "structural_strength": _rec(
+            structural_strength, "MPa", s_src[0], s_src[1], s_src[2],
+            notes=notes_unavailable.get("structural_strength"),
+        ),
+        "durability_properties": _rec(
+            durability_properties, "engineering class", d_src[0], d_src[1], d_src[2],
+            notes=notes_unavailable.get("durability_properties"),
+        ),
+    }
+
+    overall_status = _compute_overall_verification_status(records, material_type)
+
+    return {
+        "id": id,
+        "name": name,
+        "category": category,
+        "material_type": material_type,
+        "material_family": material_family,
+        "grade_variant": grade_variant,
+        "moisture_level": moisture_level,
+        "manufacturing_process": manufacturing_process,
+        "is_local_earth": is_local_earth,
+        "description": description,
+        "thickness_m": thickness_m,
+        "conductivity_w_mk": conductivity_w_mk,
+        "density_kg_m3": density_kg_m3,
+        "specific_heat_j_kgk": specific_heat_j_kgk,
+        "thermal_resistance_m2k_w": r_val,
+        "solar_absorptance": solar_absorptance,
+        "thermal_absorptance": thermal_absorptance,
+        "emissivity": thermal_absorptance,
+        "u_value_w_m2k": u_value_w_m2k,
+        "u_reduction_factor": u_reduction_factor,
+        "thermal_mass_rating": thermal_mass_rating,
+        "moisture_properties": moisture_properties,
+        "structural_strength": structural_strength,
+        "durability_properties": durability_properties,
+        "property_records": records,
+        "verification_status": overall_status,
+    }
+
+
+def _make_glazing(
+    *,
+    id: str,
+    name: str,
+    grade_variant: str,
+    description: str,
+    thickness_m: float,
+    u_value: float,
+    shgc: float,
+    visible_transmittance: float,
+    solar_absorptance: float,
+    thermal_absorptance: float,
+    source_name: str,
+    reference: str,
+    test_conditions: str,
+) -> Dict[str, Any]:
+    records = {
+        "thermal_transmittance": _rec(u_value, "W/m²K", source_name, reference, test_conditions),
+        "solar_heat_gain_coefficient": _rec(shgc, "dimensionless (0-1)", source_name, reference, test_conditions),
+        "thickness": _rec(thickness_m, "m", source_name, reference, "Nominal glass/IGU assembly thickness"),
+        "solar_absorptance": _rec(solar_absorptance, "dimensionless (0-1)", source_name, reference, test_conditions),
+        "thermal_absorptance": _rec(thermal_absorptance, "dimensionless (0-1)", source_name, reference, test_conditions),
+        "moisture_properties": _rec({"water_absorption_pct": 0.0, "condensation_risk": "Low (IGU sealed)" if u_value < 3.0 else "High in cold climates"}, "impermeable", source_name, reference, test_conditions),
+        "structural_strength": _rec({"wind_load_design": "IS 875 Part 3 / ASTM E1300"}, "standard-dependent", source_name, reference, "Annealed / tempered architectural glass"),
+        "durability_properties": _rec({"service_life_years": 25 if u_value < 3.0 else 30, "seal_standard": "EN 1279" if u_value < 3.0 else "Single pane"}, "years", source_name, reference, test_conditions),
+    }
+    return {
+        "id": id,
+        "name": name,
+        "category": "glazing",
+        "material_type": "glazing",
+        "material_family": "Glazing",
+        "grade_variant": grade_variant,
+        "moisture_level": "Impermeable glass",
+        "manufacturing_process": "Float / IGU sealed assembly",
+        "is_local_earth": False,
+        "description": description,
+        "thickness_m": thickness_m,
+        "u_value": u_value,
+        "shgc": shgc,
+        "solar_absorptance": solar_absorptance,
+        "thermal_absorptance": thermal_absorptance,
+        "emissivity": thermal_absorptance,
+        "moisture_properties": records["moisture_properties"]["value"],
+        "structural_strength": records["structural_strength"]["value"],
+        "durability_properties": records["durability_properties"]["value"],
+        "property_records": records,
+        "verification_status": "verified",
+    }
+
+
+def get_verified_materials_catalog() -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Returns the verified engineering material catalog organized by component role
+    (wall_materials, roof_materials, insulation_materials, glazing_types).
+    Covers multiple distinct grades, densities, moisture levels, and manufacturing
+    processes for RCC Concrete, Stone, Sun-Dried Mud Blocks, Adobe, Bamboo, Brick,
+    Timber, and Thermal Insulation Materials.
+    """
+    wall_materials: List[Dict[str, Any]] = [
+        # --- SUN-DRIED MUD BLOCKS & ADOBE (Distinct grades & moisture states) ---
+        _make_material(
+            id="adobe_mud",
+            name="Adobe / Sun-Dried Mud Brick — Air-Dry (300mm, 1650 kg/m³)",
+            category="earth",
+            material_type="wall",
+            material_family="Adobe",
+            grade_variant="Air-Dry Hand-Molded Adobe (<4% MC, 1650 kg/m³)",
+            moisture_level="Air-dry (<4% MC)",
+            manufacturing_process="Hand-molded sun-cured clay-silt brick with chopped straw",
+            is_local_earth=True,
+            description="Traditional high thermal mass earthen brick cured in sun; high diurnal damping and low conductivity when dry.",
+            thickness_m=0.30,
+            conductivity_w_mk=0.52,
+            density_kg_m3=1650,
+            specific_heat_j_kgk=1100,
+            solar_absorptance=0.65,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="High (10-12h lag)",
+            source_name="BIS SP 41 / CBRI Roorkee",
+            reference="BIS SP 41 (1987) Table 1 & CBRI Earthen Architecture Compendium",
+            test_conditions="Air-dry equilibrium (<4% moisture content), mean temp 24°C",
+            moisture_properties={"equilibrium_moisture_pct": 3.8, "vapour_resistance_mu": 8.0, "capillary_absorption": "High without lime plaster"},
+            structural_strength={"compressive_strength_mpa": 1.6, "flexural_strength_mpa": 0.25},
+            structural_source=("CBRI Roorkee / IS 1725 Reference", "Unstabilized Sun-Dried Clay Block Compression Tests", "Air-dry specimen, 28-day sun curing"),
+            durability_properties={"rain_erosion_resistance": "Low without sacrificial mud/lime render", "freeze_thaw": "Moderate if dry"},
+        ),
+        _make_material(
+            id="adobe_dense_clay",
+            name="Adobe — High-Density Clay Mix (300mm, 1800 kg/m³)",
+            category="earth",
+            material_type="wall",
+            material_family="Adobe",
+            grade_variant="Dense Low-Straw Clay Adobe (1800 kg/m³)",
+            moisture_level="Air-dry (4-5% MC)",
+            manufacturing_process="Hand-compacted dense clay adobe",
+            is_local_earth=True,
+            description="Denser clay-rich adobe grade with higher thermal conductivity and volumetric heat capacity than straw-rich adobe.",
+            thickness_m=0.30,
+            conductivity_w_mk=0.68,
+            density_kg_m3=1800,
+            specific_heat_j_kgk=1050,
+            solar_absorptance=0.68,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="Very High (11-13h lag)",
+            source_name="ASHRAE Handbook / BIS SP 41",
+            reference="ASHRAE Fundamentals Thermal Mass Earth Table (1800 kg/m³ adobe)",
+            test_conditions="Steady-state dry equilibrium, 24°C",
+            moisture_properties={"equilibrium_moisture_pct": 4.5, "vapour_resistance_mu": 10.0},
+            structural_strength={"compressive_strength_mpa": 2.1},
+            durability_properties={"rain_erosion_resistance": "Low-Moderate; requires roof overhang"},
+        ),
+        _make_material(
+            id="mud_block_dry",
+            name="Sun-Dried Mud Block — Dry Highland Silty-Clay (300mm, 1600 kg/m³)",
+            category="earth",
+            material_type="wall",
+            material_family="Sun-Dried Mud Blocks",
+            grade_variant="Unstabilized Dry Silty-Clay Block (<4% MC)",
+            moisture_level="Dry (<4% MC)",
+            manufacturing_process="Wooden-mold sun-dried local soil block",
+            is_local_earth=True,
+            description="Traditional Ladakhi/desert sun-dried mud block. Structural & durability metrics vary strongly by soil clay/silt ratio and require site testing.",
+            thickness_m=0.30,
+            conductivity_w_mk=0.50,
+            density_kg_m3=1600,
+            specific_heat_j_kgk=1000,
+            solar_absorptance=0.62,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="High (10-12h lag)",
+            source_name="BIS SP 41 (1987) / BEE Reference",
+            reference="BIS SP 41 Mud Phuska / Dry Earth Masonry Reference",
+            test_conditions="Dry state (<4% moisture content), 25°C mean temp",
+            moisture_properties={"equilibrium_moisture_pct": 3.5, "vapour_resistance_mu": 7.5},
+            structural_strength=None,
+            durability_properties=None,
+            notes_unavailable={
+                "structural_strength": "Unstabilized local mud block compressive strength varies (0.8-2.4 MPa) with clay mineralogy; upload site lab test report.",
+                "durability_properties": "Site-specific slaking/rain durability unavailable without soil sieve & stabilization test report.",
+            },
+        ),
+        _make_material(
+            id="mud_block_humid",
+            name="Sun-Dried Mud Block — Damp / Monsoon Equilibrium (300mm, 1780 kg/m³, 12% MC)",
+            category="earth",
+            material_type="wall",
+            material_family="Sun-Dried Mud Blocks",
+            grade_variant="Damp Unstabilized Mud Block (12% Moisture Content)",
+            moisture_level="Damp (12% MC)",
+            manufacturing_process="Sun-dried unstabilized earth block exposed to humid ambient air",
+            is_local_earth=True,
+            description="Demonstrates moisture sensitivity: 12% moisture content raises thermal conductivity by ~50% compared to dry mud blocks.",
+            thickness_m=0.30,
+            conductivity_w_mk=0.78,
+            density_kg_m3=1780,
+            specific_heat_j_kgk=1320,
+            solar_absorptance=0.72,
+            thermal_absorptance=0.92,
+            thermal_mass_rating="High capacitance, reduced R-value due to moisture",
+            source_name="CBRI / Hygrothermal Masonry Literature",
+            reference="CBRI Hygrothermal Conductivity vs Moisture Curve for Unburnt Clay (12% MC)",
+            test_conditions="Conditioned at 85% RH, 12% gravimetric moisture content",
+            moisture_properties={"equilibrium_moisture_pct": 12.0, "vapour_resistance_mu": 6.0, "capillary_absorption": "High"},
+            structural_strength=None,
+            durability_properties={"moisture_durability": "Susceptible to wet strength loss; requires waterproofing render"},
+            notes_unavailable={
+                "structural_strength": "Wet compressive strength drops markedly with moisture; provide site lab test report.",
+            },
+        ),
+        _make_material(
+            id="rammed_earth",
+            name="Stabilized Rammed Earth (350mm, 1950 kg/m³)",
+            category="earth",
+            material_type="wall",
+            material_family="Sun-Dried Mud Blocks",
+            grade_variant="Compacted 6% Cement-Stabilized Rammed Earth (1950 kg/m³)",
+            moisture_level="Cured equilibrium (5-6% MC)",
+            manufacturing_process="Pneumatically compacted monolithic formwork layers",
+            is_local_earth=True,
+            description="Monolithic compacted earth wall offering high thermal flywheel capacitance and improved erosion resistance.",
+            thickness_m=0.35,
+            conductivity_w_mk=0.82,
+            density_kg_m3=1950,
+            specific_heat_j_kgk=1180,
+            solar_absorptance=0.70,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="Very High (12-14h lag)",
+            source_name="Auroville Earth Institute / IS 1725",
+            reference="IS 1725 Soil Based Blocks & Rammed Earth Thermal Compendium",
+            test_conditions="28-day cured, air-dry ~5% MC, 25°C",
+            moisture_properties={"equilibrium_moisture_pct": 5.5, "vapour_resistance_mu": 11.0, "water_absorption_pct": 8.5},
+            structural_strength={"compressive_strength_mpa": 3.5, "dry_density_kg_m3": 1950},
+            durability_properties={"rain_erosion_resistance": "High (stabilized)", "fire_rating": "Non-combustible (Class A1)"},
+        ),
+
+        # --- BRICK (Distinct grades & processes: Burnt Clay, Perforated, Fly-Ash, CSEB, AAC) ---
+        _make_material(
+            id="red_brick",
+            name="Solid Burnt Clay Brick — Standard IS 1077 (230mm, 1920 kg/m³)",
+            category="masonry",
+            material_type="wall",
+            material_family="Brick",
+            grade_variant="Kiln-Fired Solid Clay Brick (1920 kg/m³)",
+            moisture_level="Dry equilibrium (2-3% MC)",
+            manufacturing_process="Kiln-fired solid clay brick with cement-sand mortar",
+            is_local_earth=False,
+            description="Reference solid burnt clay brick per BEE India ECBC / Eco-Niwas Samhita.",
+            thickness_m=0.23,
+            conductivity_w_mk=0.98,
+            density_kg_m3=1920,
+            specific_heat_j_kgk=800,
+            solar_absorptance=0.70,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="Moderate-High (7-8h lag)",
+            source_name="Bureau of Energy Efficiency (BEE), India",
+            reference="BEE ECBC 2017 / Eco-Niwas Samhita Appendix — Solid Burnt Clay Brick (1920 kg/m³)",
+            test_conditions="Steady-state guarded hot plate, dry masonry at 24°C",
+            moisture_properties={"water_absorption_pct": 15.0, "vapour_resistance_mu": 10.0},
+            structural_strength={"compressive_strength_mpa": 7.5, "standard": "IS 1077 Class 7.5"},
+            durability_properties={"fire_rating": "Class A1 Non-combustible", "service_life_years": 60},
+        ),
+        _make_material(
+            id="brick_perforated_clay",
+            name="Perforated Extruded Clay Brick (230mm, 1450 kg/m³)",
+            category="masonry",
+            material_type="wall",
+            material_family="Brick",
+            grade_variant="Extruded Vertically Perforated Brick (1450 kg/m³)",
+            moisture_level="Dry equilibrium (<2% MC)",
+            manufacturing_process="Vacuum-extruded and kiln-fired perforated clay brick",
+            is_local_earth=False,
+            description="Internal air cavities lower bulk density and thermal conductivity compared to solid burnt clay bricks.",
+            thickness_m=0.23,
+            conductivity_w_mk=0.58,
+            density_kg_m3=1450,
+            specific_heat_j_kgk=840,
+            solar_absorptance=0.68,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="Moderate (6-7h lag)",
+            source_name="BEE India / CBRI",
+            reference="BEE ECBC Wall Assembly Guide — Perforated Clay Brick (1450 kg/m³)",
+            test_conditions="Steady-state hot-box wall test, 24°C",
+            moisture_properties={"water_absorption_pct": 12.0, "vapour_resistance_mu": 9.0},
+            structural_strength={"compressive_strength_mpa": 10.0},
+            durability_properties={"fire_rating": "Class A1 Non-combustible", "efflorescence": "Slight/Nil"},
+        ),
+        _make_material(
+            id="brick_flyash_1750",
+            name="Fly-Ash Lime Gypsum Brick — IS 12894 (230mm, 1750 kg/m³)",
+            category="masonry",
+            material_type="wall",
+            material_family="Brick",
+            grade_variant="Press-Molded Fly-Ash Brick (1750 kg/m³)",
+            moisture_level="Air-dry (3% MC)",
+            manufacturing_process="Vibro-compacted steam/water-cured fly-ash lime brick",
+            is_local_earth=False,
+            description="Industrial pozzolanic brick with lower conductivity than dense burnt clay.",
+            thickness_m=0.23,
+            conductivity_w_mk=0.75,
+            density_kg_m3=1750,
+            specific_heat_j_kgk=880,
+            solar_absorptance=0.58,
+            thermal_absorptance=0.88,
+            thermal_mass_rating="Moderate (6-8h lag)",
+            source_name="Bureau of Energy Efficiency (BEE), India",
+            reference="BEE ECBC Material Table — Fly Ash Brick (1750 kg/m³) / IS 12894",
+            test_conditions="Dry cured specimen, 24°C",
+            moisture_properties={"water_absorption_pct": 14.0, "vapour_resistance_mu": 11.0},
+            structural_strength={"compressive_strength_mpa": 7.5, "standard": "IS 12894"},
+            durability_properties={"fire_rating": "Class A1 Non-combustible", "service_life_years": 50},
+        ),
+        _make_material(
+            id="cseb_blocks",
+            name="Compressed Stabilized Earth Block — CSEB 5% Cement (230mm, 1850 kg/m³)",
+            category="earth",
+            material_type="wall",
+            material_family="Brick",
+            grade_variant="5% Cement-Stabilized Compressed Soil Block (1850 kg/m³)",
+            moisture_level="Cured air-dry (4% MC)",
+            manufacturing_process="Hydraulic/manual press compaction (Auram press), 28-day moist cure",
+            is_local_earth=True,
+            description="Engineered local soil block stabilized with 5% cement for high wet strength and moderate thermal capacitance.",
+            thickness_m=0.23,
+            conductivity_w_mk=0.85,
+            density_kg_m3=1850,
+            specific_heat_j_kgk=1000,
+            solar_absorptance=0.68,
+            thermal_absorptance=0.88,
+            thermal_mass_rating="Moderate-High (8-10h lag)",
+            source_name="Auroville Earth Institute / BIS IS 1725",
+            reference="IS 1725:2013 & Auroville CSEB Thermal Testing Report",
+            test_conditions="28-day cured, air-dry ~4% MC",
+            moisture_properties={"water_absorption_pct": 10.5, "vapour_resistance_mu": 10.0},
+            structural_strength={"compressive_strength_mpa": 4.5, "wet_to_dry_strength_ratio": 0.65},
+            durability_properties={"weathering": "Good with cement/lime stabilization", "fire_rating": "Non-combustible"},
+        ),
+        _make_material(
+            id="brick_aac_600",
+            name="Autoclaved Aerated Concrete (AAC) Block — IS 2185 (200mm, 600 kg/m³)",
+            category="masonry",
+            material_type="wall",
+            material_family="Brick",
+            grade_variant="AAC Grade 1 Cellular Block (600 kg/m³)",
+            moisture_level="Dry equilibrium (4-5% MC)",
+            manufacturing_process="Autoclaved steam-cured aerated concrete block",
+            is_local_earth=False,
+            description="Lightweight cellular masonry block with very low thermal conductivity per BEE ECBC.",
+            thickness_m=0.20,
+            conductivity_w_mk=0.16,
+            density_kg_m3=600,
+            specific_heat_j_kgk=1000,
+            solar_absorptance=0.55,
+            thermal_absorptance=0.88,
+            thermal_mass_rating="Low mass, high R-value",
+            source_name="Bureau of Energy Efficiency (BEE), India",
+            reference="BEE ECBC 2017 Material Reference — AAC Block (550-650 kg/m³, IS 2185 Part 3)",
+            test_conditions="Oven/air-dry equilibrium, 24°C",
+            moisture_properties={"vapour_resistance_mu": 6.0, "capillary_absorption": "Moderate — requires breathable render"},
+            structural_strength={"compressive_strength_mpa": 3.5, "standard": "IS 2185 Part 3 Grade 1"},
+            durability_properties={"fire_rating": "4-hour fire resistance (Class A1)", "freeze_thaw": "Moderate unless sealed"},
+        ),
+
+        # --- STONE (Granite, Sandstone, Limestone) ---
+        _make_material(
+            id="local_stone",
+            name="Granite Rubble / Ashlar Masonry — Dry (350mm, 2650 kg/m³)",
+            category="stone",
+            material_type="wall",
+            material_family="Stone",
+            grade_variant="Dense Granite Stone Masonry (2650 kg/m³)",
+            moisture_level="Dry (<1% MC)",
+            manufacturing_process="Quarried dressed/rubble granite with lime-cement mortar",
+            is_local_earth=True,
+            description="Very dense Himalayan/Deccan granite masonry. Extreme thermal mass but high thermal conductivity requiring insulation in cold climates.",
+            thickness_m=0.35,
+            conductivity_w_mk=2.80,
+            density_kg_m3=2650,
+            specific_heat_j_kgk=820,
+            solar_absorptance=0.72,
+            thermal_absorptance=0.91,
+            thermal_mass_rating="Extreme mass, high conductivity (needs insulation)",
+            source_name="Bureau of Energy Efficiency (BEE), India / BIS SP 41",
+            reference="BEE ECBC Stone Table (Granite 2600-2700 kg/m³) & SP 41",
+            test_conditions="Dry quarry specimen, 24°C mean temp",
+            moisture_properties={"water_absorption_pct": 0.4, "vapour_resistance_mu": 100.0},
+            structural_strength={"compressive_strength_mpa": 110.0, "standard": "IS 1121"},
+            durability_properties={"freeze_thaw": "Excellent", "service_life_years": 100},
+        ),
+        _make_material(
+            id="stone_sandstone_dry",
+            name="Sandstone Masonry — Dry Desert Grade (350mm, 2250 kg/m³)",
+            category="stone",
+            material_type="wall",
+            material_family="Stone",
+            grade_variant="Jodhpur / Vindhyan Sandstone (2250 kg/m³)",
+            moisture_level="Dry (1-2% MC)",
+            manufacturing_process="Cut sandstone block masonry",
+            is_local_earth=True,
+            description="Porous sedimentary stone widely used in Rajasthan; lower conductivity than granite with strong thermal mass.",
+            thickness_m=0.35,
+            conductivity_w_mk=1.85,
+            density_kg_m3=2250,
+            specific_heat_j_kgk=740,
+            solar_absorptance=0.65,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="High (9-11h lag)",
+            source_name="Bureau of Energy Efficiency (BEE), India",
+            reference="BEE ECBC Material Properties — Sandstone (2200-2400 kg/m³)",
+            test_conditions="Dry specimen, 24°C mean temp",
+            moisture_properties={"water_absorption_pct": 3.2, "vapour_resistance_mu": 30.0},
+            structural_strength={"compressive_strength_mpa": 45.0},
+            durability_properties={"weathering": "High in arid climates", "fire_rating": "Class A1"},
+        ),
+        _make_material(
+            id="stone_limestone_damp",
+            name="Limestone Masonry — Damp Coastal/Humid Grade (300mm, 2400 kg/m³)",
+            category="stone",
+            material_type="wall",
+            material_family="Stone",
+            grade_variant="Medium-Density Limestone (2400 kg/m³, 4% MC)",
+            moisture_level="Damp (4% MC)",
+            manufacturing_process="Cut limestone block masonry",
+            is_local_earth=True,
+            description="Moderately porous limestone under humid exposure; lower conductivity than granite.",
+            thickness_m=0.30,
+            conductivity_w_mk=1.45,
+            density_kg_m3=2400,
+            specific_heat_j_kgk=890,
+            solar_absorptance=0.58,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="High (8-10h lag)",
+            source_name="BEE ECBC / ASHRAE Fundamentals",
+            reference="BEE ECBC Limestone (2300-2500 kg/m³) & ASHRAE Ch. 26",
+            test_conditions="Moist equilibrium (~4% MC), 24°C",
+            moisture_properties={"water_absorption_pct": 4.0, "vapour_resistance_mu": 40.0},
+            structural_strength={"compressive_strength_mpa": 35.0},
+            durability_properties={"weathering": "Susceptible to acid rain; good in neutral humidity"},
+        ),
+
+        # --- RCC CONCRETE & CONCRETE MASONRY ---
+        _make_material(
+            id="concrete_block",
+            name="Concrete Masonry Block — Dense Solid (200mm, 2100 kg/m³)",
+            category="masonry",
+            material_type="wall",
+            material_family="RCC Concrete",
+            grade_variant="Dense Solid Concrete Block (2100 kg/m³)",
+            moisture_level="Cured equilibrium (3% MC)",
+            manufacturing_process="Vibro-cast concrete masonry unit (IS 2185 Part 1)",
+            is_local_earth=False,
+            description="Dense precast concrete block wall; high thermal conductance without external insulation.",
+            thickness_m=0.20,
+            conductivity_w_mk=1.30,
+            density_kg_m3=2100,
+            specific_heat_j_kgk=880,
+            solar_absorptance=0.65,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="Moderate mass, low R-value",
+            source_name="Bureau of Energy Efficiency (BEE), India",
+            reference="BEE ECBC Concrete Masonry Unit (1800-2100 kg/m³)",
+            test_conditions="28-day cured air-dry equilibrium, 24°C",
+            moisture_properties={"water_absorption_pct": 8.0, "vapour_resistance_mu": 35.0},
+            structural_strength={"compressive_strength_mpa": 5.0, "standard": "IS 2185 Part 1 Grade C"},
+            durability_properties={"fire_rating": "Class A1 Non-combustible", "service_life_years": 60},
+        ),
+        _make_material(
+            id="rcc_wall_m25",
+            name="RCC Concrete Wall — M25 Normal Weight (200mm, 2400 kg/m³)",
+            category="concrete",
+            material_type="wall",
+            material_family="RCC Concrete",
+            grade_variant="M25 Reinforced Cement Concrete (2400 kg/m³)",
+            moisture_level="Cured structural equilibrium (3-4% MC)",
+            manufacturing_process="Cast-in-situ vibrated reinforced cement concrete (IS 456)",
+            is_local_earth=False,
+            description="M25 structural reinforced concrete shear wall; very high thermal conductivity and mass.",
+            thickness_m=0.20,
+            conductivity_w_mk=1.58,
+            density_kg_m3=2400,
+            specific_heat_j_kgk=880,
+            solar_absorptance=0.68,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="High mass, severe thermal bridge without insulation",
+            source_name="BEE ECBC / BIS SP 41 / NIST SRD 81",
+            reference="BEE ECBC Normal Weight Concrete (2240-2400 kg/m³) & IS 456",
+            test_conditions="28-day moist cured, dry indoor equilibrium, 24°C",
+            moisture_properties={"vapour_resistance_mu": 80.0, "water_absorption_pct": 4.5},
+            structural_strength={"compressive_strength_mpa": 25.0, "tensile_flexural_mpa": 3.5, "standard": "IS 456 M25"},
+            durability_properties={"fire_rating": "Class A1 (2-4 hr)", "freeze_thaw": "Good with air entrainment", "service_life_years": 75},
+        ),
+        _make_material(
+            id="rcc_lightweight_1200",
+            name="Lightweight Aggregate Concrete Wall (200mm, 1200 kg/m³)",
+            category="concrete",
+            material_type="wall",
+            material_family="RCC Concrete",
+            grade_variant="Structural Lightweight Concrete (1200 kg/m³)",
+            moisture_level="Air-dry (4% MC)",
+            manufacturing_process="Expanded clay / foamed aggregate concrete",
+            is_local_earth=False,
+            description="Lightweight aggregate concrete with significantly lower conductivity than normal-weight M25 RCC.",
+            thickness_m=0.20,
+            conductivity_w_mk=0.42,
+            density_kg_m3=1200,
+            specific_heat_j_kgk=960,
+            solar_absorptance=0.62,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="Moderate mass, improved insulation",
+            source_name="NIST SRD 81 / BEE ECBC",
+            reference="NIST SRD 81 Cellular/Lightweight Concrete & BEE ECBC (600-1200 kg/m³)",
+            test_conditions="Guarded hot plate steady state, mean temp 24°C",
+            moisture_properties={"vapour_resistance_mu": 15.0, "water_absorption_pct": 12.0},
+            structural_strength={"compressive_strength_mpa": 12.0},
+            durability_properties={"fire_rating": "Class A1", "service_life_years": 60},
+        ),
+
+        # --- BAMBOO & TIMBER WALL ASSEMBLIES ---
+        _make_material(
+            id="bamboo_culm_dry",
+            name="Structural Bamboo Culm Wall — Seasoned (100mm, 650 kg/m³, 12% MC)",
+            category="bio",
+            material_type="wall",
+            material_family="Bamboo",
+            grade_variant="Seasoned Structural Bamboo Culm (12% MC, 650 kg/m³)",
+            moisture_level="Air-seasoned (12% MC)",
+            manufacturing_process="Borax-boric treated mature bamboo culms (split/round)",
+            is_local_earth=True,
+            description="Lightweight renewable bio-structural wall suited for humid/seismic zones; low thermal mass.",
+            thickness_m=0.10,
+            conductivity_w_mk=0.17,
+            density_kg_m3=650,
+            specific_heat_j_kgk=1450,
+            solar_absorptance=0.52,
+            thermal_absorptance=0.88,
+            thermal_mass_rating="Low thermal mass, breathable",
+            source_name="INBAR / ISO 22157 / BIS IS 15912",
+            reference="ISO 22157 Bamboo Physical-Mechanical Standard & CARBSE Thermal Studies",
+            test_conditions="Seasoned to 12% moisture content, 25°C",
+            moisture_properties={"equilibrium_moisture_pct": 12.0, "vapour_resistance_mu": 20.0},
+            structural_strength={"compressive_strength_mpa": 48.0, "tensile_strength_mpa": 140.0, "standard": "ISO 22157"},
+            durability_properties={"biodegradation": "Requires borate preservative treatment; 25-35 yr sheltered life"},
+        ),
+        _make_material(
+            id="timber_pine_softwood",
+            name="Timber Wall — Himalayan Pine / Deodar Softwood (100mm, 520 kg/m³, 12% MC)",
+            category="bio",
+            material_type="wall",
+            material_family="Timber",
+            grade_variant="Kiln-Dried Softwood Plank Assembly (12% MC, 520 kg/m³)",
+            moisture_level="Kiln-dried (12% MC)",
+            manufacturing_process="Planed tongue-and-groove seasoned softwood planks",
+            is_local_earth=True,
+            description="Low-conductivity mountain softwood timber wall; good intrinsic R-value and moderate heat capacity.",
+            thickness_m=0.10,
+            conductivity_w_mk=0.13,
+            density_kg_m3=520,
+            specific_heat_j_kgk=1500,
+            solar_absorptance=0.58,
+            thermal_absorptance=0.89,
+            thermal_mass_rating="Low-Moderate (wood heat capacity)",
+            source_name="NIST SRD 81 / BIS SP 41",
+            reference="NIST SRD 81 Softwood Lumber & BIS SP 41 Timber Table",
+            test_conditions="Guarded hot plate at 24°C mean temp, 12% moisture content",
+            moisture_properties={"equilibrium_moisture_pct": 12.0, "vapour_resistance_mu": 40.0},
+            structural_strength={"compressive_strength_parallel_mpa": 34.0, "bending_strength_mpa": 58.0, "standard": "IS 3629"},
+            durability_properties={"service_life_years": 50, "treatment": "Preservative/moisture barrier advised at plinth"},
+        ),
+        _make_material(
+            id="timber_hardwood_teak",
+            name="Timber Wall — Seasoned Hardwood / Sal-Teak (75mm, 720 kg/m³, 12% MC)",
+            category="bio",
+            material_type="wall",
+            material_family="Timber",
+            grade_variant="Dense Structural Hardwood (12% MC, 720 kg/m³)",
+            moisture_level="Seasoned (12% MC)",
+            manufacturing_process="Milled seasoned hardwood planking",
+            is_local_earth=True,
+            description="Higher-density hardwood grade with greater structural capacity and higher thermal conductivity than softwood pine.",
+            thickness_m=0.075,
+            conductivity_w_mk=0.17,
+            density_kg_m3=720,
+            specific_heat_j_kgk=1400,
+            solar_absorptance=0.64,
+            thermal_absorptance=0.90,
+            thermal_mass_rating="Low-Moderate",
+            source_name="ASHRAE Fundamentals / IS 3629",
+            reference="ASHRAE Ch. 26 Hardwood (720 kg/m³) & BIS IS 3629",
+            test_conditions="12% moisture content, 24°C",
+            moisture_properties={"equilibrium_moisture_pct": 12.0, "vapour_resistance_mu": 50.0},
+            structural_strength={"compressive_strength_parallel_mpa": 52.0, "bending_strength_mpa": 85.0},
+            durability_properties={"termite_decay_resistance": "Class I Natural Durability (Teak/Sal heartwood)", "service_life_years": 60},
+        ),
+    ]
+
+    roof_materials: List[Dict[str, Any]] = [
+        _make_material(
+            id="mud_straw_timber",
+            name="Mud-Plastered Poplar / Timber & Straw Roof (150mm, 1200 kg/m³)",
+            category="earth",
+            material_type="roof",
+            material_family="Timber",
+            grade_variant="Traditional Ladakhi Poplar Rafter + Clay Silt Composite (150mm)",
+            moisture_level="Air-dry highland (<5% MC)",
+            manufacturing_process="Local poplar rafters, willow twigs, dry straw, compacted clay silt",
+            is_local_earth=True,
+            description="Vernacular cold-desert roof deck combining timber framing with insulating straw and thermal-mass clay silt.",
+            thickness_m=0.15,
+            conductivity_w_mk=0.35,
+            density_kg_m3=1200,
+            specific_heat_j_kgk=1300,
+            solar_absorptance=0.60,
+            thermal_absorptance=0.90,
+            source_name="CBRI / BIS SP 41 Mud Phuska Reference",
+            reference="BIS SP 41 Composite Mud-Phuska & Timber Roof Table",
+            test_conditions="Dry highland equilibrium, 24°C",
+            moisture_properties={"equilibrium_moisture_pct": 4.5, "rain_shedding": "Requires waterproof membrane in wet climates"},
+            structural_strength=None,
+            durability_properties={"maintenance": "Periodic clay re-tamping required"},
+            notes_unavailable={
+                "structural_strength": "Span load capacity depends on local poplar rafter spacing and diameter; verify per site structural check.",
+            },
+        ),
+        _make_material(
+            id="thatch_bamboo",
+            name="Thatch & Bamboo Sloped Roof (120mm, 380 kg/m³)",
+            category="bio",
+            material_type="roof",
+            material_family="Bamboo",
+            grade_variant="Seasoned Bamboo Frame + Compressed Reed Thatch (120mm)",
+            moisture_level="Air-dry (12-14% MC)",
+            manufacturing_process="Treated bamboo purlins with bundled grass/reed thatch",
+            is_local_earth=True,
+            description="Bio-based micro-porous insulating roof assembly with high specific heat capacity.",
+            thickness_m=0.12,
+            conductivity_w_mk=0.14,
+            density_kg_m3=380,
+            specific_heat_j_kgk=1600,
+            solar_absorptance=0.50,
+            thermal_absorptance=0.85,
+            source_name="CBRI / INBAR Vernacular Roof Compendium",
+            reference="CBRI Thatch Roof Thermal Conductivity Reference & ISO 22157 Bamboo Frame",
+            test_conditions="Air-dry compacted reed thatch, 24°C",
+            moisture_properties={"equilibrium_moisture_pct": 13.0, "rain_shedding": "Sloped >30° required"},
+            structural_strength={"bamboo_culm_bending_mpa": 85.0},
+            durability_properties={"fire_rating": "Combustible unless boron/fire-retardant treated", "service_life_years": 15},
+        ),
+        _make_material(
+            id="bamboo_mat_board",
+            name="Bamboo Mat Corrugated Sheet / Board Roof (12mm, 850 kg/m³)",
+            category="bio",
+            material_type="roof",
+            material_family="Bamboo",
+            grade_variant="Phenolic-Resin Hot-Pressed Bamboo Mat Board (IS 13958)",
+            moisture_level="Dry (8-10% MC)",
+            manufacturing_process="Woven bamboo mats bonded with PF resin under heat and pressure",
+            is_local_earth=True,
+            description="Engineered bamboo roofing sheet replacing corrugated metal with much lower thermal conductivity.",
+            thickness_m=0.012,
+            conductivity_w_mk=0.19,
+            density_kg_m3=850,
+            specific_heat_j_kgk=1450,
+            solar_absorptance=0.58,
+            thermal_absorptance=0.88,
+            source_name="IPIRTI Bengaluru / BIS IS 13958",
+            reference="IS 13958 & IPIRTI Bamboo Mat Corrugated Sheet Datasheet",
+            test_conditions="Dry conditioned board, 25°C",
+            moisture_properties={"water_absorption_24h_pct": 6.5},
+            structural_strength={"modulus_of_rupture_mpa": 55.0},
+            durability_properties={"weathering": "Waterproof PF resin exterior grade", "service_life_years": 25},
+        ),
+        _make_material(
+            id="rcc_concrete",
+            name="RCC Concrete Slab — M25 Normal Weight (150mm, 2400 kg/m³)",
+            category="masonry",
+            material_type="roof",
+            material_family="RCC Concrete",
+            grade_variant="M25 Cast-in-Situ Reinforced Concrete Slab (150mm, 2400 kg/m³)",
+            moisture_level="Cured equilibrium (3-4% MC)",
+            manufacturing_process="Cast-in-situ vibrated reinforced cement concrete (IS 456)",
+            is_local_earth=False,
+            description="Standard flat RCC concrete slab. High thermal conductivity causes rapid night heat loss and daytime solar heat gain unless insulated.",
+            thickness_m=0.15,
+            conductivity_w_mk=1.58,
+            density_kg_m3=2400,
+            specific_heat_j_kgk=880,
+            solar_absorptance=0.70,
+            thermal_absorptance=0.90,
+            source_name="Bureau of Energy Efficiency (BEE), India / BIS SP 41",
+            reference="BEE ECBC 2017 — Normal Weight Concrete Slab (2400 kg/m³)",
+            test_conditions="28-day cured, dry indoor equilibrium, 24°C",
+            moisture_properties={"vapour_resistance_mu": 80.0, "water_absorption_pct": 4.5},
+            structural_strength={"compressive_strength_mpa": 25.0, "standard": "IS 456 M25"},
+            durability_properties={"fire_rating": "Class A1 Non-combustible", "service_life_years": 75},
+        ),
+        _make_material(
+            id="rcc_m30_dense",
+            name="RCC Concrete Slab — M30 Dense Aggregate (150mm, 2450 kg/m³)",
+            category="concrete",
+            material_type="roof",
+            material_family="RCC Concrete",
+            grade_variant="M30 High-Strength Dense Aggregate Slab (2450 kg/m³)",
+            moisture_level="Cured equilibrium (3% MC)",
+            manufacturing_process="Ready-mix M30 vibrated reinforced concrete",
+            is_local_earth=False,
+            description="Higher-density structural concrete grade with elevated thermal conductivity compared to M25/lightweight concrete.",
+            thickness_m=0.15,
+            conductivity_w_mk=1.75,
+            density_kg_m3=2450,
+            specific_heat_j_kgk=900,
+            solar_absorptance=0.72,
+            thermal_absorptance=0.90,
+            source_name="BIS SP 41 / ASHRAE Fundamentals",
+            reference="ASHRAE Dense Aggregate Concrete (2450 kg/m³) & IS 456 M30",
+            test_conditions="Dry structural concrete, 24°C",
+            moisture_properties={"vapour_resistance_mu": 95.0},
+            structural_strength={"compressive_strength_mpa": 30.0, "standard": "IS 456 M30"},
+            durability_properties={"fire_rating": "Class A1", "service_life_years": 80},
+        ),
+        _make_material(
+            id="cgi_sheet",
+            name="Corrugated Galvanized Iron (CGI) Sheet (1.5mm, 7800 kg/m³)",
+            category="metal",
+            material_type="roof",
+            material_family="Metal",
+            grade_variant="Zinc-Coated Mild Steel Sheet (0.5-1.5mm nominal)",
+            moisture_level="Impermeable metal",
+            manufacturing_process="Cold-rolled galvanized steel sheet (IS 277)",
+            is_local_earth=False,
+            description="Uninsulated metal sheet roof; negligible thermal resistance and rapid radiative/conductive cooling at night.",
+            thickness_m=0.0015,
+            conductivity_w_mk=45.0,
+            density_kg_m3=7800,
+            specific_heat_j_kgk=480,
+            solar_absorptance=0.75,
+            thermal_absorptance=0.25,
+            u_value_w_m2k=5.80,
+            source_name="ASHRAE Fundamentals / BIS IS 277",
+            reference="ASHRAE Ch. 26 Steel Sheet & IS 277 Galvanized Steel Sheets",
+            test_conditions="25°C ambient, uninsulated single skin",
+            moisture_properties={"water_absorption_pct": 0.0, "vapour_resistance_mu": "Impermeable (metal)"},
+            structural_strength={"yield_strength_mpa": 240.0, "standard": "IS 277"},
+            durability_properties={"corrosion_resistance": "275 gsm zinc coating recommended for humid regions"},
+        ),
+    ]
+
+    insulation_materials: List[Dict[str, Any]] = [
+        _make_material(
+            id="none",
+            name="None (Uninsulated)",
+            category="none",
+            material_type="insulation",
+            material_family="None",
+            grade_variant="No added thermal insulation layer",
+            moisture_level="N/A",
+            manufacturing_process="N/A",
+            is_local_earth=False,
+            description="Direct envelope heat transfer without added thermal resistance layer.",
+            thickness_m=0.0,
+            conductivity_w_mk=1.0,
+            density_kg_m3=0.0,
+            specific_heat_j_kgk=0.0,
+            solar_absorptance=None,
+            thermal_absorptance=None,
+            u_reduction_factor=1.0,
+            thermal_resistance_override=0.0,
+            source_name="Baseline Reference",
+            reference="Zero insulation baseline (R_insul = 0.0 m²K/W)",
+            test_conditions="N/A",
+            moisture_properties={"notes": "No insulation layer"},
+            structural_strength={"notes": "N/A"},
+            durability_properties={"notes": "N/A"},
+        ),
+        _make_material(
+            id="straw_woodwool",
+            name="Compressed Straw / Wood-Wool Board (50mm, 280 kg/m³)",
+            category="bio",
+            material_type="insulation",
+            material_family="Thermal Insulation",
+            grade_variant="Mineral-Bonded Wood-Wool / Straw Board (280 kg/m³)",
+            moisture_level="Dry (8% MC)",
+            manufacturing_process="Shredded wood-wool / agricultural straw bonded with magnesite/cement",
+            is_local_earth=True,
+            description="Bio-based thermal and acoustic insulation board manufactured from agricultural/forestry fibre.",
+            thickness_m=0.05,
+            conductivity_w_mk=0.058,
+            density_kg_m3=280,
+            specific_heat_j_kgk=1800,
+            solar_absorptance=None,
+            thermal_absorptance=0.90,
+            u_reduction_factor=0.45,
+            source_name="BIS IS 3308 / NIST SRD 81 Wood-Fiber Reference",
+            reference="IS 3308 Wood Wool Building Slabs & NIST SRD 81 Wood-Fiber Board",
+            test_conditions="Guarded hot plate, mean temp 24°C, dry conditioned",
+            moisture_properties={"vapour_resistance_mu": 4.0, "hygroscopic_buffering": "Breathable"},
+            structural_strength={"bending_strength_mpa": 0.65},
+            durability_properties={"fire_rating": "Class B-s1 (mineral-bonded)", "decay_resistance": "Good when kept dry"},
+        ),
+        _make_material(
+            id="eps_50",
+            name="Expanded Polystyrene — EPS Type I (50mm, 16 kg/m³)",
+            category="synthetic",
+            material_type="insulation",
+            material_family="Thermal Insulation",
+            grade_variant="EPS Molded Bead Type I (16 kg/m³)",
+            moisture_level="Dry (<1% vol)",
+            manufacturing_process="Steam-expanded molded polystyrene bead board (IS 4671)",
+            is_local_earth=False,
+            description="Low-density EPS insulation board verified in NIST SRD 81 & BEE ECBC.",
+            thickness_m=0.05,
+            conductivity_w_mk=0.038,
+            density_kg_m3=16,
+            specific_heat_j_kgk=1300,
+            solar_absorptance=None,
+            thermal_absorptance=0.90,
+            u_reduction_factor=0.32,
+            source_name="NIST SRD 81 / BEE India ECBC",
+            reference="NIST SRD 81 Polystyrene Foam (16 kg/m³) & BEE ECBC EPS (15-30 kg/m³)",
+            test_conditions="200mm Guarded Hot Plate at 24°C (75°F) mean temperature",
+            moisture_properties={"vapour_resistance_mu": 40.0, "water_absorption_pct": 2.5},
+            structural_strength={"compressive_strength_10pct_mpa": 0.07, "standard": "IS 4671"},
+            durability_properties={"service_life_years": 50, "uv_sensitivity": "Must be covered/plastered"},
+        ),
+        _make_material(
+            id="insul_eps_24",
+            name="Expanded Polystyrene — EPS High-Density (50mm, 24 kg/m³)",
+            category="synthetic",
+            material_type="insulation",
+            material_family="Thermal Insulation",
+            grade_variant="EPS High-Density Grade (24 kg/m³)",
+            moisture_level="Dry (<1% vol)",
+            manufacturing_process="High-density steam-molded EPS board",
+            is_local_earth=False,
+            description="Higher-density EPS grade with lower conductivity (0.034 W/mK) and higher compressive strength for roof decks.",
+            thickness_m=0.05,
+            conductivity_w_mk=0.034,
+            density_kg_m3=24,
+            specific_heat_j_kgk=1350,
+            solar_absorptance=None,
+            thermal_absorptance=0.90,
+            u_reduction_factor=0.29,
+            source_name="NIST SRD 81 / BEE India ECBC",
+            reference="NIST SRD 81 Molded Polystyrene (24 kg/m³) & BEE ECBC",
+            test_conditions="Guarded hot plate, 24°C mean temp",
+            moisture_properties={"vapour_resistance_mu": 60.0, "water_absorption_pct": 1.8},
+            structural_strength={"compressive_strength_10pct_mpa": 0.14},
+            durability_properties={"service_life_years": 50},
+        ),
+        _make_material(
+            id="xps_100",
+            name="Extruded Polystyrene — XPS Closed-Cell (100mm, 35 kg/m³)",
+            category="synthetic",
+            material_type="insulation",
+            material_family="Thermal Insulation",
+            grade_variant="XPS High-Compressive Closed-Cell Board (35 kg/m³)",
+            moisture_level="Closed-cell moisture resistant",
+            manufacturing_process="Continuous extrusion polystyrene foam",
+            is_local_earth=False,
+            description="Moisture-resistant closed-cell rigid foam for severe sub-zero roofs and perimeter ground coupling.",
+            thickness_m=0.10,
+            conductivity_w_mk=0.029,
+            density_kg_m3=35,
+            specific_heat_j_kgk=1450,
+            solar_absorptance=None,
+            thermal_absorptance=0.90,
+            u_reduction_factor=0.18,
+            source_name="NIST SRD 81 / BEE India ECBC",
+            reference="NIST SRD 81 Extruded Polystyrene & BEE ECBC XPS (25-45 kg/m³)",
+            test_conditions="Guarded hot plate, 24°C mean temp, aged 90 days",
+            moisture_properties={"vapour_resistance_mu": 150.0, "water_absorption_vol_pct": 0.5},
+            structural_strength={"compressive_strength_10pct_mpa": 0.30},
+            durability_properties={"freeze_thaw": "Excellent", "service_life_years": 50},
+        ),
+        _make_material(
+            id="insul_mineral_wool_48",
+            name="Mineral / Rock Wool Board (50mm, 48 kg/m³)",
+            category="mineral",
+            material_type="insulation",
+            material_family="Thermal Insulation",
+            grade_variant="Spun Basalt Rock Wool Semi-Rigid Board (48 kg/m³)",
+            moisture_level="Dry (<1% MC)",
+            manufacturing_process="Spun volcanic basalt fiber with thermosetting binder (IS 8183)",
+            is_local_earth=False,
+            description="Non-combustible mineral wool board verified in NIST SRD 81 and BEE ECBC.",
+            thickness_m=0.05,
+            conductivity_w_mk=0.035,
+            density_kg_m3=48,
+            specific_heat_j_kgk=840,
+            solar_absorptance=None,
+            thermal_absorptance=0.90,
+            u_reduction_factor=0.30,
+            source_name="NIST SRD 81 / BEE India ECBC",
+            reference="NIST SRD 81 Mineral Wool Board (48 kg/m³) & BEE ECBC / IS 8183",
+            test_conditions="Guarded hot plate at 24°C mean temperature",
+            moisture_properties={"vapour_resistance_mu": 1.3, "water_absorption": "Hydrophobic (resin treated)"},
+            structural_strength={"compressive_stress_10pct_mpa": 0.02},
+            durability_properties={"fire_rating": "Class A1 Non-combustible (>1000°C)", "service_life_years": 50},
+        ),
+        _make_material(
+            id="insul_fiberglass_24",
+            name="Fiberglass / Glass Wool Blanket (50mm, 24 kg/m³)",
+            category="mineral",
+            material_type="insulation",
+            material_family="Thermal Insulation",
+            grade_variant="Resin-Bonded Glass Wool Blanket (24 kg/m³)",
+            moisture_level="Dry",
+            manufacturing_process="Rotary-spun borosilicate glass fiber blanket (IS 8183)",
+            is_local_earth=False,
+            description="Lightweight fiberglass blanket insulation for pitched roofs and framed cavities.",
+            thickness_m=0.05,
+            conductivity_w_mk=0.037,
+            density_kg_m3=24,
+            specific_heat_j_kgk=840,
+            solar_absorptance=None,
+            thermal_absorptance=0.90,
+            u_reduction_factor=0.32,
+            source_name="NIST SRD 81 / BEE India ECBC",
+            reference="NIST SRD 81 Fibrous Glass Blanket (24 kg/m³) & BEE ECBC",
+            test_conditions="Guarded hot plate at 24°C mean temperature",
+            moisture_properties={"vapour_resistance_mu": 1.2, "notes": "Must stay dry; vapour barrier needed in cold zones"},
+            structural_strength=None,
+            durability_properties={"fire_rating": "Class A1 Non-combustible"},
+            notes_unavailable={
+                "structural_strength": "Flexible blanket insulation is non-load-bearing.",
+            },
+        ),
+        _make_material(
+            id="insul_puf_35",
+            name="Rigid Polyurethane Foam — PUF/PUR (50mm, 35 kg/m³)",
+            category="synthetic",
+            material_type="insulation",
+            material_family="Thermal Insulation",
+            grade_variant="Closed-Cell Rigid PUR/PIR Foam (35 kg/m³)",
+            moisture_level="Closed-cell",
+            manufacturing_process="Continuous rigid polyurethane foam panel",
+            is_local_earth=False,
+            description="Ultra-low conductivity rigid foam for extreme cold or space-constrained shelter roofs.",
+            thickness_m=0.05,
+            conductivity_w_mk=0.024,
+            density_kg_m3=35,
+            specific_heat_j_kgk=1450,
+            solar_absorptance=None,
+            thermal_absorptance=0.90,
+            u_reduction_factor=0.22,
+            source_name="Bureau of Energy Efficiency (BEE), India / NIST SRD 81",
+            reference="BEE ECBC PUR/PIR Table (30-40 kg/m³) & NIST SRD 81 Cellular Plastics",
+            test_conditions="Aged specimen, guarded hot plate at 24°C",
+            moisture_properties={"vapour_resistance_mu": 60.0, "water_absorption_pct": 1.5},
+            structural_strength={"compressive_strength_mpa": 0.18},
+            durability_properties={"service_life_years": 45},
+        ),
+    ]
+
+    glazing_types: List[Dict[str, Any]] = [
+        _make_glazing(
+            id="single_clear",
+            name="Single Glazed Clear Float Glass (4mm)",
+            grade_variant="4mm Uncoated Clear Float Glass",
+            description="Standard single-pane glass; high solar transmission but poor nighttime thermal insulation.",
+            thickness_m=0.004,
+            u_value=5.7,
+            shgc=0.82,
+            visible_transmittance=0.88,
+            solar_absorptance=0.09,
+            thermal_absorptance=0.84,
+            source_name="ASHRAE Fundamentals / BEE ECBC",
+            reference="BEE ECBC Fenestration Baseline & ASHRAE Ch. 15 Single Clear 4mm",
+            test_conditions="NFRC 100 Winter Boundary (Tin=21°C, Tout=-18°C, wind 5.5 m/s)",
+        ),
+        _make_glazing(
+            id="double_clear",
+            name="Double Glazed Air Cavity IGU (4-12-4mm)",
+            grade_variant="Double Clear 4mm + 12mm Dry Air Gap + 4mm",
+            description="Insulated double-pane glass unit cutting conductive heat loss roughly in half.",
+            thickness_m=0.020,
+            u_value=2.8,
+            shgc=0.70,
+            visible_transmittance=0.78,
+            solar_absorptance=0.14,
+            thermal_absorptance=0.84,
+            source_name="ASHRAE Fundamentals / BEE ECBC",
+            reference="BEE ECBC Double Clear IGU & ASHRAE Ch. 15",
+            test_conditions="NFRC 100 / ISO 15099 standard center-of-glass + frame",
+        ),
+        _make_glazing(
+            id="double_low_e",
+            name="Double Glazed Low-E Argon Filled IGU (4-12-4mm)",
+            grade_variant="Soft-Coat Low-E (e=0.04) + 12mm 90% Argon",
+            description="High-performance insulated glazing with low-emissivity metallic coating and argon gas fill.",
+            thickness_m=0.020,
+            u_value=1.6,
+            shgc=0.55,
+            visible_transmittance=0.72,
+            solar_absorptance=0.16,
+            thermal_absorptance=0.84,
+            source_name="ASHRAE Fundamentals / BEE ECBC",
+            reference="BEE ECBC High-Performance Low-E IGU & NFRC Certified Glazing",
+            test_conditions="NFRC 100 / ISO 15099",
+        ),
+    ]
+
+    return {
+        "wall_materials": wall_materials,
+        "roof_materials": roof_materials,
+        "insulation_materials": insulation_materials,
+        "glazing_types": glazing_types,
+    }
+
+
+def build_custom_property_records(payload: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """
+    Constructs per-property verification records for a custom/architect-submitted material.
+    Any missing property is explicitly marked verification_status='unavailable'.
+    """
+    src_name = (payload.get("source_name") or "").strip() or None
+    ref = (payload.get("reference") or "").strip() or None
+    cond = (payload.get("test_conditions") or "").strip() or None
+    provided_records = payload.get("property_records") or {}
+
+    def _build_field(prop_key: str, val: Any, unit: str) -> Dict[str, Any]:
+        if prop_key in provided_records and isinstance(provided_records[prop_key], dict):
+            rec = dict(provided_records[prop_key])
+            if val is not None and rec.get("value") is None:
+                rec["value"] = val
+            rec.setdefault("unit", unit)
+            if rec.get("value") is None:
+                rec["verification_status"] = "unavailable"
+            elif not rec.get("verification_status") or rec.get("verification_status") == "unavailable":
+                rec["verification_status"] = "user_verified" if rec.get("source_name") else "unavailable"
+            return rec
+        if val is None or val == "":
+            return _rec(None, unit, None, None, None)
+        if not src_name or not ref:
+            return {
+                "value": val,
+                "unit": unit,
+                "source_name": src_name,
+                "reference": ref,
+                "test_conditions": cond,
+                "verification_status": "unavailable",
+                "notes": "Value entered without source/reference; verification required.",
+            }
+        return _rec(val, unit, src_name, ref, cond or "Architect-provided datasheet / test report", status="user_verified")
+
+    records = {
+        "thermal_conductivity": _build_field("thermal_conductivity", payload.get("conductivity_w_mk"), "W/mK"),
+        "density": _build_field("density", payload.get("density_kg_m3"), "kg/m³"),
+        "specific_heat_capacity": _build_field("specific_heat_capacity", payload.get("specific_heat_j_kgk"), "J/kgK"),
+        "thickness": _build_field("thickness", payload.get("thickness_m"), "m"),
+        "solar_absorptance": _build_field("solar_absorptance", payload.get("solar_absorptance"), "dimensionless (0-1)"),
+        "thermal_absorptance": _build_field("thermal_absorptance", payload.get("thermal_absorptance"), "dimensionless (0-1)"),
+        "moisture_properties": _build_field("moisture_properties", payload.get("moisture_properties"), "vapour mu / MC %"),
+        "structural_strength": _build_field("structural_strength", payload.get("structural_strength"), "MPa"),
+        "durability_properties": _build_field("durability_properties", payload.get("durability_properties"), "engineering class"),
+    }
+
+    r_val = payload.get("thermal_resistance_m2k_w")
+    if r_val is None and payload.get("thickness_m") and payload.get("conductivity_w_mk"):
+        if float(payload["conductivity_w_mk"]) > 0:
+            r_val = round(float(payload["thickness_m"]) / float(payload["conductivity_w_mk"]), 4)
+    records["thermal_resistance"] = _build_field("thermal_resistance", r_val, "m²K/W")
+
+    if payload.get("material_type") == "glazing":
+        records["thermal_transmittance"] = _build_field("thermal_transmittance", payload.get("u_value"), "W/m²K")
+        records["solar_heat_gain_coefficient"] = _build_field("solar_heat_gain_coefficient", payload.get("shgc"), "dimensionless (0-1)")
+
+    return records
+
+
+def validate_material_for_simulation(material: Optional[Dict[str, Any]], role: str) -> List[Dict[str, str]]:
+    """
+    Validates that a material selected for simulation has verified thermal properties.
+    Returns a list of missing/unavailable property descriptions; empty list means valid.
+    """
+    if not material:
+        return [{"role": role, "property": "material_record", "reason": f"Selected {role} material was not found in the verified database."}]
+
+    mat_id = material.get("id", "unknown")
+    mat_name = material.get("name", mat_id)
+    if role == "insulation" and mat_id == "none":
+        return []
+
+    records = material.get("property_records") or {}
+    required = CORE_THERMAL_FIELDS_BY_TYPE.get(role, [])
+    issues: List[Dict[str, str]] = []
+    for attr_name, prop_key in required:
+        val = material.get(attr_name)
+        rec = records.get(prop_key, {})
+        status = rec.get("verification_status")
+        if val is None or status == "unavailable":
+            issues.append({
+                "role": role,
+                "material_id": mat_id,
+                "material_name": mat_name,
+                "property": prop_key,
+                "reason": f"{mat_name} ({role}) is missing verified '{prop_key}'. Please provide a verified value with source/reference or upload a technical datasheet.",
+            })
+    return issues
+
+
+def save_material_datasheet(material_id: str, filename: str, file_bytes: bytes) -> Dict[str, Any]:
+    """
+    Stores an architect-uploaded technical datasheet on disk and extracts readable
+    metadata/snippets if PDF or text/CSV.
+    """
+    upload_dir = os.path.join(os.path.dirname(__file__), "uploads", "datasheets")
+    os.makedirs(upload_dir, exist_ok=True)
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", os.path.basename(filename or "datasheet.pdf"))
+    stored_name = f"{material_id}_{uuid.uuid4().hex[:8]}_{safe_name}"
+    stored_path = os.path.join(upload_dir, stored_name)
+    with open(stored_path, "wb") as f:
+        f.write(file_bytes)
+
+    extracted_preview = ""
+    lower = safe_name.lower()
+    if lower.endswith(".pdf"):
+        try:
+            import io
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(file_bytes))
+            text_chunks = [page.extract_text() or "" for page in reader.pages[:3]]
+            extracted_preview = "\n".join(text_chunks).strip()[:600]
+        except Exception:
+            extracted_preview = ""
+    elif lower.endswith((".txt", ".csv", ".json")):
+        try:
+            extracted_preview = file_bytes.decode("utf-8", errors="ignore")[:600]
+        except Exception:
+            extracted_preview = ""
+
+    return {
+        "datasheet_filename": safe_name,
+        "datasheet_path": stored_path,
+        "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        "extracted_preview": extracted_preview,
+    }

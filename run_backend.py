@@ -1,15 +1,35 @@
 import os
+import subprocess
 import sys
 
-# Ensure backend package can be imported regardless of execution directory
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+VENV_PYTHON = os.path.join(ROOT_DIR, "venv", "Scripts", "python.exe")
+
+# Ensure this launcher always runs with the project's existing virtual environment
+if os.path.isfile(VENV_PYTHON):
+    _current_exe = os.path.normcase(os.path.abspath(sys.executable))
+    _venv_exe = os.path.normcase(os.path.abspath(VENV_PYTHON))
+    if _current_exe != _venv_exe and os.environ.get("AASHRAY_VENV_REEXEC") != "1":
+        _env = os.environ.copy()
+        _env["AASHRAY_VENV_REEXEC"] = "1"
+        raise SystemExit(subprocess.call([VENV_PYTHON, os.path.abspath(__file__), *sys.argv[1:]], env=_env))
+
+# Ensure backend package can be imported regardless of working directory
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
 os.environ.setdefault("DISABLE_SQLALCHEMY_CEXT", "1")
 
-# ─── Fix: Windows Application Control blocks SQLAlchemy Cython .pyd DLL files.
-# Rename any blocked .pyd extension files so SQLAlchemy falls back to pure
-# Python equivalents automatically. This is a one-time, non-destructive fix.
+
 def _disable_sqlalchemy_cext_dlls():
-    import glob, importlib.util
+    """
+    Windows Application Control can block SQLAlchemy Cython .pyd extensions.
+    Rename any blocked .pyd extension files inside the active environment so
+    SQLAlchemy falls back to pure Python cleanly.
+    """
+    import glob
+    import importlib.util
+
     spec = importlib.util.find_spec("sqlalchemy")
     if not spec or not spec.origin:
         return
@@ -19,17 +39,24 @@ def _disable_sqlalchemy_cext_dlls():
         if not os.path.exists(blocked_name):
             try:
                 os.rename(pyd, blocked_name)
-            except Exception:
+            except OSError:
                 pass
+
 
 _disable_sqlalchemy_cext_dlls()
 
-import uvicorn
+import uvicorn  # noqa: E402
+from backend.main import app  # noqa: E402
+
 
 if __name__ == "__main__":
+    host = os.getenv("AASHRAY_HOST", "127.0.0.1")
+    port = int(os.getenv("AASHRAY_PORT", "8000"))
+
     print("========================================================")
     print("AASHRAY: Mitti Se Mausam Tak")
-    print("FastAPI MySQL-Only Physics Simulation Server (SIH26051 DRDO)")
-    print("API documentation: http://localhost:8000/docs")
+    print("FastAPI MySQL + Elmer FEM Thermal Simulation Server")
+    print(f"Python: {sys.executable}")
+    print(f"API documentation: http://localhost:{port}/docs")
     print("========================================================")
-    uvicorn.run("backend.main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(app, host=host, port=port, reload=False)

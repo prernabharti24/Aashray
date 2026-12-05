@@ -201,15 +201,17 @@ def run_e2e():
         del_auth = urllib.request.Request(f'http://127.0.0.1:8000/api/users/{res_auth_reg["user"]["id"]}', method='DELETE')
         urllib.request.urlopen(del_auth)
 
-        # 7. Simulate endpoint (persisting simulation to MySQL)
+        # 7. Elmer FEM health & simulation endpoint (persisting simulation to MySQL)
+        health_res = json.loads(urllib.request.urlopen('http://127.0.0.1:8000/api/thermal-simulation/health').read().decode('utf-8'))
+        assert health_res['solver_available'] is True
         sim_req = urllib.request.Request(
-            'http://127.0.0.1:8000/api/simulate',
-            data=json.dumps({'design': default_shelter}).encode('utf-8'),
+            'http://127.0.0.1:8000/api/thermal-simulation/run',
+            data=json.dumps({'design': default_shelter, 'simulation_type': 'transient'}).encode('utf-8'),
             headers={'Content-Type': 'application/json'}
         )
         sim_res = json.loads(urllib.request.urlopen(sim_req).read().decode('utf-8'))
-        print(f'6. /api/simulate: 2 AM temp={sim_res["temp_at_2am"]}°C, total loss={sim_res["total_heat_loss_kwh"]} kWh')
-        assert sim_res['mean_indoor_temp'] is not None
+        print(f'6. /api/thermal-simulation/run: 2 AM temp={sim_res["indoor_temp_at_2am_c"]}°C, total loss={sim_res["total_heat_loss_kwh"]} kWh')
+        assert sim_res['mean_indoor_temp_c'] is not None
 
         # 7. Recommendation endpoint
         rec_req = urllib.request.Request(

@@ -98,6 +98,48 @@ def init_db():
                 conn.execute(text("ALTER TABLE shelters ADD COLUMN last_active_step VARCHAR(50) DEFAULT 'design'"))
                 conn.commit()
 
+            # 7. materials verified database columns
+            material_migrations = [
+                ("material_family", "VARCHAR(80) NULL"),
+                ("grade_variant", "VARCHAR(150) NULL"),
+                ("moisture_level", "VARCHAR(100) NULL"),
+                ("manufacturing_process", "VARCHAR(150) NULL"),
+                ("thermal_resistance_m2k_w", "FLOAT NULL"),
+                ("thermal_absorptance", "FLOAT NULL"),
+                ("moisture_properties", "JSON NULL"),
+                ("structural_strength", "JSON NULL"),
+                ("durability_properties", "JSON NULL"),
+                ("property_records", "JSON NULL"),
+                ("verification_status", "VARCHAR(50) DEFAULT 'verified'"),
+                ("datasheet_filename", "VARCHAR(255) NULL"),
+                ("datasheet_path", "VARCHAR(500) NULL"),
+                ("uploaded_by_user_id", "VARCHAR(100) NULL"),
+            ]
+            for col_name, col_def in material_migrations:
+                exists = conn.execute(text(f"SHOW COLUMNS FROM materials LIKE '{col_name}'")).fetchone()
+                if not exists:
+                    conn.execute(text(f"ALTER TABLE materials ADD COLUMN {col_name} {col_def}"))
+                    conn.commit()
+
+            # 8. climates real weather metadata & parameters columns
+            climate_migrations = [
+                ("longitude", "FLOAT NULL"),
+                ("hourly_relative_humidity", "JSON NULL"),
+                ("hourly_dni", "JSON NULL"),
+                ("hourly_dhi", "JSON NULL"),
+                ("hourly_wind_direction", "JSON NULL"),
+                ("data_type", "VARCHAR(50) DEFAULT 'typical_meteorological'"),
+                ("source_name", "VARCHAR(150) NULL"),
+                ("source_reference", "VARCHAR(255) NULL"),
+                ("observation_period", "VARCHAR(150) NULL"),
+                ("verification_status", "VARCHAR(50) DEFAULT 'verified'"),
+            ]
+            for col_name, col_def in climate_migrations:
+                exists = conn.execute(text(f"SHOW COLUMNS FROM climates LIKE '{col_name}'")).fetchone()
+                if not exists:
+                    conn.execute(text(f"ALTER TABLE climates ADD COLUMN {col_name} {col_def}"))
+                    conn.commit()
+
             # 6. floorplans.shelter_id (1:N: shelter has multiple floorplans)
             res_fp_shelter = conn.execute(text("SHOW COLUMNS FROM floorplans LIKE 'shelter_id'")).fetchone()
             if not res_fp_shelter:

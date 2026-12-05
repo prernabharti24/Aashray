@@ -52,7 +52,8 @@ export const DashboardPage: React.FC = () => {
       await runSimulation();
       setActivePage('results');
     } catch (e) {
-      console.error("Simulation failed", e);
+      console.error("Elmer FEM simulation failed", e);
+      setActivePage('simulation');
     }
   };
 
@@ -442,10 +443,10 @@ export const DashboardPage: React.FC = () => {
               Module 2
             </span>
             <h3 className="text-lg font-bold text-forest font-sans">
-              Transient Thermal Solver
+              Elmer FEM Thermal Solver
             </h3>
             <p className="text-xs text-gray-600 mt-2 leading-relaxed">
-              Execute high-precision 24-hour diurnal heat diffusion calculations. Diagnose dominant heat-loss pathways and critical night lows.
+              Execute real 3D steady-state and 24-hour transient Finite Element heat diffusion via ElmerSolver &amp; ElmerGrid. Diagnose surface flux and critical night lows.
             </p>
           </div>
           
@@ -454,7 +455,7 @@ export const DashboardPage: React.FC = () => {
               onClick={() => setActivePage('simulation')}
               className="w-full flex items-center justify-center space-x-2 py-2.5 px-4 rounded-xl bg-forest hover:bg-teal-dark text-white font-semibold text-xs shadow-sm transition-all cursor-pointer active:scale-95"
             >
-              <span>Run Thermal Solver</span>
+              <span>Run Elmer FEM Solver</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>

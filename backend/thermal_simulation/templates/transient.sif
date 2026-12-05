@@ -1,0 +1,86 @@
+! AASHRAY Elmer FEM Transient Thermal Analysis Template
+Header
+  CHECK KEYWORDS Warn
+  Mesh DB "." "{MESH_DIR}"
+  Results Directory "{RESULTS_DIR}"
+End
+
+Simulation
+  Max Output Level = 4
+  Coordinate System = {COORDINATE_SYSTEM}
+  Simulation Type = Transient
+  Timestepping Method = BDF
+  BDF Order = 1
+  Timestep Sizes = {TIMESTEP_SIZE_SEC}
+  Timestep Intervals = {TIMESTEP_INTERVALS}
+  Output Intervals = 1
+  Steady State Max Iterations = 1
+End
+
+Constants
+  Stefan Boltzmann = 5.67e-08
+End
+
+{BODIES_BLOCK}
+
+{INITIAL_CONDITIONS_BLOCK}
+
+Equation 1
+  Name = "Heat Equation"
+  Active Solvers(2) = 1 2
+End
+
+Solver 1
+  Equation = "Heat Equation"
+  Procedure = "HeatSolve" "HeatSolver"
+  Variable = "Temperature"
+  Calculate Loads = True
+  Exec Solver = Always
+  Linear System Solver = Iterative
+  Linear System Iterative Method = BiCGStab
+  Linear System Preconditioning = ILU0
+  Linear System Max Iterations = 1000
+  Linear System Convergence Tolerance = 1.0e-8
+  Steady State Convergence Tolerance = 1.0e-6
+End
+
+Solver 2
+  Equation = "Flux Compute"
+  Procedure = "FluxSolver" "FluxSolver"
+  Calculate Flux = True
+  Target Variable = String "Temperature"
+  Flux Coefficient = String "Heat Conductivity"
+  Linear System Solver = Iterative
+  Linear System Iterative Method = BiCGStab
+  Linear System Preconditioning = ILU0
+  Linear System Max Iterations = 500
+  Linear System Convergence Tolerance = 1.0e-8
+End
+
+Solver 3
+  Exec Solver = After Timestep
+  Equation = "ResultOutput"
+  Procedure = "ResultOutputSolve" "ResultOutputSolver"
+  Output File Name = "case"
+  Vtu Format = True
+  Ascii Output = True
+End
+
+Solver 4
+  Exec Solver = After Timestep
+  Equation = "SaveScalars"
+  Procedure = "SaveData" "SaveScalars"
+  Filename = "scalars.dat"
+  Variable 1 = "Time"
+  Variable 2 = "Temperature"
+  Operator 2 = "min"
+  Operator 3 = "max"
+  Operator 4 = "mean"
+{PROBE_COORDS_BLOCK}
+End
+
+{MATERIALS_BLOCK}
+
+{BODY_FORCES_BLOCK}
+
+{BOUNDARY_CONDITIONS_BLOCK}

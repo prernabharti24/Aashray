@@ -26,3 +26,9 @@ venv/
 .DS_Store
 Thumbs.db
 *.log
+
+# Generated Elmer simulation outputs
+backend/thermal_simulation/simulations/*
+
+# Generated test datasheet uploads
+backend/uploads/datasheets/test_custom_mud_99_*.txt

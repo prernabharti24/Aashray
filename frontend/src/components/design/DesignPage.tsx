@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useShelter } from '../../context/ShelterContext';
 import { ShelterViewer3D } from './ShelterViewer3D';
+import { MaterialDatabaseModal } from './MaterialDatabaseModal';
+import { WeatherDataModal, WEATHER_DATA_TYPE_LABELS } from './WeatherDataModal';
 import {
   Compass,
   MapPin,
@@ -12,7 +14,11 @@ import {
   Thermometer,
   CheckCircle2,
   ArrowRight,
-  Home
+  Home,
+  Database,
+  CloudSun,
+  ShieldCheck,
+  AlertTriangle
 } from 'lucide-react';
 
 export const DesignPage: React.FC = () => {
@@ -26,10 +32,19 @@ export const DesignPage: React.FC = () => {
 
   const [isAdvancedOpen, setIsAdvancedOpen] = useState<boolean>(false);
   const [saveToast, setSaveToast] = useState<boolean>(false);
+  const [isMaterialModalOpen, setIsMaterialModalOpen] = useState<boolean>(false);
+  const [materialModalFocusId, setMaterialModalFocusId] = useState<string | undefined>(undefined);
+  const [isWeatherModalOpen, setIsWeatherModalOpen] = useState<boolean>(false);
 
-  const activeClimate = climates.find(c => c.id === currentDesign.location_id) || climates[0];
+  const activeClimate = climates.find(c => c.id === currentDesign.location_id);
   const wallMat = materials.wall_materials.find(m => m.id === currentDesign.wall_material_id) || materials.wall_materials[0];
   const roofMat = materials.roof_materials.find(m => m.id === currentDesign.roof_material_id) || materials.roof_materials[0];
+  const insulMat = materials.insulation_materials.find(m => m.id === currentDesign.insulation_id) || materials.insulation_materials[0];
+
+  const openMaterialInspector = (matId?: string) => {
+    setMaterialModalFocusId(matId);
+    setIsMaterialModalOpen(true);
+  };
 
   const handleSave = () => {
     setSaveToast(true);
@@ -95,14 +110,21 @@ export const DesignPage: React.FC = () => {
         {/* LEFT COLUMN: Parameters Form (7 cols) */}
         <div className="lg:col-span-7 space-y-6">
           
-          {/* 1. LOCATION */}
+          {/* 1. LOCATION & REAL WEATHER */}
           <div className="bg-white rounded-3xl p-6 border border-[#E2DFD2] shadow-sm space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center space-x-2">
                 <MapPin className="w-5 h-5 text-forest" />
-                <h2 className="text-base font-bold text-forest">LOCATION & MICROCLIMATE</h2>
+                <h2 className="text-base font-bold text-forest">LOCATION & REAL WEATHER DATA</h2>
               </div>
-              <span className="text-xs text-earth font-bold">{activeClimate.design_day}</span>
+              <button
+                type="button"
+                onClick={() => setIsWeatherModalOpen(true)}
+                className="px-3 py-1.5 rounded-xl bg-mint/60 hover:bg-mint text-forest text-xs font-bold border border-[#C8E6C9] flex items-center space-x-1.5 transition-colors"
+              >
+                <CloudSun className="w-3.5 h-3.5 text-earth" />
+                <span>Fetch Live/Historical or Upload EPW</span>
+              </button>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
@@ -118,16 +140,47 @@ export const DesignPage: React.FC = () => {
                         : 'border-[#E5E3D8] hover:border-forest/40 bg-[#FAF9F5] text-gray-700'
                     }`}
                   >
-                    <span className="text-xs block font-bold">{c.name.split(' (')[0]}</span>
-                    <span className="text-[10px] text-gray-500">{c.region.split(',')[0]}</span>
+                    <span className="text-xs block font-bold truncate">{c.name.split(' (')[0]}</span>
+                    <span className="text-[10px] text-gray-500 block truncate">{c.region.split(',')[0]}</span>
+                    {c.data_type && (
+                      <span className="text-[9px] font-bold text-earth uppercase block mt-0.5">
+                        {c.data_type === 'live_weather' ? 'Live' : c.data_type === 'historical_observations' ? 'Observed' : 'TMY/EPW'}
+                      </span>
+                    )}
                   </button>
                 );
               })}
             </div>
 
-            <p className="text-xs text-gray-500 bg-[#FAF9F5] p-3 rounded-xl border border-[#EBE8DC]">
-              <strong>Climate Context:</strong> {activeClimate.description}
-            </p>
+            {activeClimate ? (
+              <div className="text-xs text-gray-600 bg-[#FAF9F5] p-3.5 rounded-xl border border-[#EBE8DC] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                    (WEATHER_DATA_TYPE_LABELS[activeClimate.data_type || 'typical_meteorological'] || WEATHER_DATA_TYPE_LABELS.typical_meteorological).badgeClass
+                  }`}>
+                    {(WEATHER_DATA_TYPE_LABELS[activeClimate.data_type || 'typical_meteorological'] || WEATHER_DATA_TYPE_LABELS.typical_meteorological).label}
+                  </span>
+                  <span className="text-[11px] font-bold text-earth">{activeClimate.observation_period || activeClimate.design_day}</span>
+                </div>
+                <p><strong>Source:</strong> {activeClimate.source_name || 'Verified Meteorological Reference'}</p>
+                <p>
+                  <strong>Parameters:</strong>{' '}
+                  Temp {Math.min(...activeClimate.hourly_outdoor_temp)}°C to {Math.max(...activeClimate.hourly_outdoor_temp)}°C •{' '}
+                  Peak Solar {Math.max(...activeClimate.hourly_solar_irradiance)} W/m² •{' '}
+                  Avg Wind {(activeClimate.hourly_wind_speed.reduce((a, b) => a + b, 0) / 24).toFixed(1)} m/s
+                  {activeClimate.hourly_relative_humidity?.length ? ` • RH ${Math.round(activeClimate.hourly_relative_humidity.reduce((a, b) => a + b, 0) / 24)}%` : ''}
+                  {activeClimate.hourly_wind_direction?.length ? ` • Dir ${Math.round(activeClimate.hourly_wind_direction[12] ?? activeClimate.hourly_wind_direction[0])}°` : ''}
+                </p>
+              </div>
+            ) : (
+              <div className="bg-rose-50 border border-rose-200 text-rose-800 p-3.5 rounded-xl text-xs flex items-start space-x-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  <strong>Weather data unavailable for '{currentDesign.location_id}'.</strong>{' '}
+                  Please fetch real meteorological data or upload an EnergyPlus <code>.epw</code> file. Another location will not be silently substituted.
+                </div>
+              </div>
+            )}
           </div>
 
           {/* 1.5 SHELTER TYPOLOGY */}
@@ -270,9 +323,19 @@ export const DesignPage: React.FC = () => {
 
           {/* 4. MATERIALS */}
           <div className="bg-white rounded-3xl p-6 border border-[#E2DFD2] shadow-sm space-y-5">
-            <div className="flex items-center space-x-2">
-              <Layers className="w-5 h-5 text-forest" />
-              <h2 className="text-base font-bold text-forest">ENVELOPE MATERIALS</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-2">
+                <Layers className="w-5 h-5 text-forest" />
+                <h2 className="text-base font-bold text-forest">VERIFIED ENVELOPE MATERIALS</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => openMaterialInspector(wallMat.id)}
+                className="px-3 py-1.5 rounded-xl bg-mint/60 hover:bg-mint text-forest text-xs font-bold border border-[#C8E6C9] flex items-center space-x-1.5 transition-colors"
+              >
+                <Database className="w-3.5 h-3.5 text-forest" />
+                <span>Material DB & Datasheets</span>
+              </button>
             </div>
 
             {/* Wall Material */}
@@ -281,11 +344,21 @@ export const DesignPage: React.FC = () => {
                 <label className="text-xs font-bold text-forest uppercase">
                   Wall Construction
                 </label>
-                {wallMat.is_local_earth && (
-                  <span className="text-[10px] font-bold text-earth bg-solar/40 px-2 py-0.5 rounded-full">
-                    🌱 Local High Thermal Mass
-                  </span>
-                )}
+                <div className="flex items-center space-x-1.5">
+                  {wallMat.is_local_earth && (
+                    <span className="text-[10px] font-bold text-earth bg-solar/40 px-2 py-0.5 rounded-full">
+                      Local Earth / Bio
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openMaterialInspector(wallMat.id)}
+                    className="text-[10px] font-bold text-forest bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex items-center space-x-1 hover:bg-emerald-100"
+                  >
+                    <ShieldCheck className="w-3 h-3" />
+                    <span>{wallMat.verification_status === 'pending_architect_verification' ? 'Needs Data' : 'Inspect Specs'}</span>
+                  </button>
+                </div>
               </div>
               <select
                 value={currentDesign.wall_material_id}
@@ -294,11 +367,19 @@ export const DesignPage: React.FC = () => {
               >
                 {materials.wall_materials.map(w => (
                   <option key={w.id} value={w.id}>
-                    {w.is_local_earth ? '🌱 ' : ''}{w.name}
+                    {w.material_family ? `[${w.material_family}] ` : ''}{w.name}
                   </option>
                 ))}
               </select>
-              <p className="text-[11px] text-gray-500 mt-1">{wallMat.description}</p>
+              <p className="text-[11px] text-gray-500 mt-1">
+                {wallMat.description}
+                {wallMat.conductivity_w_mk != null && wallMat.density_kg_m3 != null && (
+                  <span className="block text-[10px] text-forest font-semibold mt-0.5">
+                    k={wallMat.conductivity_w_mk} W/mK • ρ={wallMat.density_kg_m3} kg/m³ • Cp={wallMat.specific_heat_j_kgk} J/kgK
+                    {wallMat.moisture_level ? ` • ${wallMat.moisture_level}` : ''}
+                  </span>
+                )}
+              </p>
             </div>
 
             {/* Roof Material */}
@@ -307,11 +388,21 @@ export const DesignPage: React.FC = () => {
                 <label className="text-xs font-bold text-forest uppercase">
                   Roof Deck
                 </label>
-                {roofMat.is_local_earth && (
-                  <span className="text-[10px] font-bold text-earth bg-solar/40 px-2 py-0.5 rounded-full">
-                    🌱 Local Bio-Structure
-                  </span>
-                )}
+                <div className="flex items-center space-x-1.5">
+                  {roofMat.is_local_earth && (
+                    <span className="text-[10px] font-bold text-earth bg-solar/40 px-2 py-0.5 rounded-full">
+                      Local Bio-Structure
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openMaterialInspector(roofMat.id)}
+                    className="text-[10px] font-bold text-forest bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex items-center space-x-1 hover:bg-emerald-100"
+                  >
+                    <ShieldCheck className="w-3 h-3" />
+                    <span>Inspect Specs</span>
+                  </button>
+                </div>
               </div>
               <select
                 value={currentDesign.roof_material_id}
@@ -320,7 +411,7 @@ export const DesignPage: React.FC = () => {
               >
                 {materials.roof_materials.map(r => (
                   <option key={r.id} value={r.id}>
-                    {r.is_local_earth ? '🌱 ' : ''}{r.name}
+                    {r.material_family ? `[${r.material_family}] ` : ''}{r.name}
                   </option>
                 ))}
               </select>
@@ -329,9 +420,21 @@ export const DesignPage: React.FC = () => {
 
             {/* Insulation */}
             <div>
-              <label className="block text-xs font-bold text-forest uppercase mb-1.5">
-                Thermal Insulation Layer
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-bold text-forest uppercase">
+                  Thermal Insulation Layer
+                </label>
+                {insulMat.id !== 'none' && (
+                  <button
+                    type="button"
+                    onClick={() => openMaterialInspector(insulMat.id)}
+                    className="text-[10px] font-bold text-forest bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex items-center space-x-1 hover:bg-emerald-100"
+                  >
+                    <ShieldCheck className="w-3 h-3" />
+                    <span>NIST / BEE Specs</span>
+                  </button>
+                )}
+              </div>
               <select
                 value={currentDesign.insulation_id}
                 onChange={e => updateDesign({ insulation_id: e.target.value })}
@@ -339,7 +442,7 @@ export const DesignPage: React.FC = () => {
               >
                 {materials.insulation_materials.map(i => (
                   <option key={i.id} value={i.id}>
-                    {i.id === 'straw_woodwool' ? '🌾 ' : ''}{i.name}
+                    {i.name}
                   </option>
                 ))}
               </select>
@@ -581,6 +684,17 @@ export const DesignPage: React.FC = () => {
         </div>
 
       </div>
+
+      <MaterialDatabaseModal
+        isOpen={isMaterialModalOpen}
+        onClose={() => setIsMaterialModalOpen(false)}
+        initialMaterialId={materialModalFocusId}
+      />
+
+      <WeatherDataModal
+        isOpen={isWeatherModalOpen}
+        onClose={() => setIsWeatherModalOpen(false)}
+      />
 
     </div>
   );

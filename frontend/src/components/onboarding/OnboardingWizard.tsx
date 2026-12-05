@@ -30,7 +30,7 @@ import {
   SEARCHABLE_CITIES,
   searchLocations,
   reverseGeocodeCoordinates,
-  generateClimateForLocation,
+  fetchVerifiedClimateForLocation,
   type CityLocation
 } from '../../utils/locationService';
 
@@ -366,19 +366,41 @@ export const OnboardingWizard: React.FC = () => {
     setTimeout(() => setStatusMessage(null), 3000);
   };
 
-  // Select a Searched City / Location
-  const handleSelectCity = (city: CityLocation) => {
-    const customClimate = generateClimateForLocation(city);
-    addCustomClimate(customClimate);
+  // Select a Searched City / Location — fetches real meteorological data (never synthetic)
+  const handleSelectCity = async (city: CityLocation) => {
+    const existingRef = climates.find(c => c.id === city.id);
+    if (existingRef && existingRef.verification_status !== 'unavailable') {
+      updateDesign({
+        location_id: existingRef.id,
+        name: `${city.name} Shelter`
+      });
+      setIsSearchOpen(false);
+      setLocationError(null);
+      setStatusMessage(`Location set to ${existingRef.name} (${existingRef.source_name || 'Verified Reference'})`);
+      setTimeout(() => setStatusMessage(null), 3500);
+      return;
+    }
 
-    updateDesign({
-      location_id: customClimate.id,
-      name: `${city.name} Shelter`
-    });
-    setIsSearchOpen(false);
+    setIsLocating(true);
     setLocationError(null);
-    setStatusMessage(`Location set to ${city.name}, ${city.country} (${city.climate_category})`);
-    setTimeout(() => setStatusMessage(null), 3500);
+    try {
+      const realClimate = await fetchVerifiedClimateForLocation(city, 'live');
+      addCustomClimate(realClimate);
+      updateDesign({
+        location_id: realClimate.id,
+        name: `${city.name} Shelter`
+      });
+      setIsSearchOpen(false);
+      setStatusMessage(`Retrieved live meteorological data for ${city.name} (${realClimate.source_name})`);
+      setTimeout(() => setStatusMessage(null), 4000);
+    } catch (err: any) {
+      setLocationError(
+        err?.message ||
+        `Weather data for ${city.name} is currently unavailable. Please upload a valid EnergyPlus .epw weather file in the Design Studio or choose a verified reference station.`
+      );
+    } finally {
+      setIsLocating(false);
+    }
   };
 
   // Geolocation Detection
@@ -397,9 +419,9 @@ export const OnboardingWizard: React.FC = () => {
           const lat = pos.coords.latitude;
           const lon = pos.coords.longitude;
           const detectedCity = await reverseGeocodeCoordinates(lat, lon);
-          handleSelectCity(detectedCity);
-        } catch {
-          setLocationError("Could not determine area name from GPS coordinates. Please search your city.");
+          await handleSelectCity(detectedCity);
+        } catch (e: any) {
+          setLocationError(e?.message || "Could not retrieve verified weather for your GPS coordinates. Please search your city or upload an EPW file.");
         } finally {
           setIsLocating(false);
         }

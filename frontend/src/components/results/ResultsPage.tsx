@@ -1,387 +1,527 @@
-import React, { useState, useEffect } from 'react';
-import { useShelter } from '../../context/ShelterContext';
-import { fetchTemperatureGraphApi } from '../../services/api';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Thermometer,
-  Moon,
-  Snowflake,
-  Sparkles,
+  Activity,
   ArrowRight,
+  Cpu,
+  Download,
   FileText,
-  Info,
-  Sun
+  Flame,
+  GitCompare,
+  Layers,
+  Play,
+  ShieldCheck,
+  Sparkles,
+  Sun,
+  Thermometer,
 } from 'lucide-react';
+import { useShelter } from '../../context/ShelterContext';
+import {
+  fetchTemperatureGraphApi,
+  getThermalSimulationDownloadUrl,
+} from '../../services/api';
 
 export const ResultsPage: React.FC = () => {
   const {
-    currentDesign,
+    thermalResult,
     simulationResult,
+    setActivePage,
     runComparison,
     setIsComparisonOpen,
     setIsReportOpen,
-    setActivePage
+    isLoading,
   } = useShelter();
 
   const [graphUrl, setGraphUrl] = useState<string | null>(null);
-  const [graphLoading, setGraphLoading] = useState<boolean>(false);
   const [graphError, setGraphError] = useState<string | null>(null);
+  const [compareError, setCompareError] = useState<string | null>(null);
+
+  const hourlySource = useMemo(
+    () =>
+      thermalResult?.hourly_data && thermalResult.hourly_data.length > 0
+        ? thermalResult.hourly_data
+        : simulationResult?.hourly_data || [],
+    [thermalResult?.hourly_data, simulationResult?.hourly_data]
+  );
+
+  const hourlyValidationError = useMemo(() => {
+    if (!hourlySource || hourlySource.length === 0) {
+      return 'Simulation hourly temperature series is unavailable.';
+    }
+    const hasInvalidValues = hourlySource.some(p => {
+      const tIn = (p as any).indoor_temp_c ?? (p as any).indoor_temp;
+      const tOut = (p as any).outdoor_temp_c ?? (p as any).outdoor_temp;
+      return typeof tIn !== 'number' || !Number.isFinite(tIn) || typeof tOut !== 'number' || !Number.isFinite(tOut);
+    });
+    return hasInvalidValues
+      ? 'Simulation hourly temperature series contains missing or invalid values.'
+      : null;
+  }, [hourlySource]);
 
   useEffect(() => {
     let active = true;
-    let createdUrl: string | null = null;
+    let objectUrl: string | null = null;
 
-    if (simulationResult?.hourly_data && simulationResult.hourly_data.length > 0) {
-      setGraphLoading(true);
-      setGraphError(null);
-
-      fetchTemperatureGraphApi(simulationResult.hourly_data)
-        .then((url) => {
-          if (active) {
-            createdUrl = url;
-            setGraphUrl(url);
-            setGraphLoading(false);
-          } else {
-            URL.revokeObjectURL(url);
-          }
-        })
-        .catch((err) => {
-          if (active) {
-            console.error('Failed to generate Matplotlib graph:', err);
-            setGraphError('Unable to generate Matplotlib graph from backend.');
-            setGraphLoading(false);
-          }
-        });
+    if (hourlyValidationError) {
+      return;
     }
+
+    fetchTemperatureGraphApi(hourlySource)
+      .then(url => {
+        if (!active) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        objectUrl = url;
+        setGraphError(null);
+        setGraphUrl(url);
+      })
+      .catch(err => {
+        if (active) {
+          setGraphUrl(null);
+          setGraphError(err instanceof Error ? err.message : 'Unable to render temperature chart.');
+        }
+      });
 
     return () => {
       active = false;
-      if (createdUrl) {
-        URL.revokeObjectURL(createdUrl);
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
       }
     };
-  }, [simulationResult?.hourly_data]);
+  }, [hourlySource, hourlyValidationError]);
 
-  if (!simulationResult) {
+  if (!thermalResult && !simulationResult) {
     return (
-      <div className="max-w-xl mx-auto py-20 text-center space-y-4">
-        <div className="w-16 h-16 rounded-3xl bg-mint text-forest flex items-center justify-center mx-auto text-2xl">
-          🌡️
+      <div className="bg-white rounded-3xl border border-[#E2DFD2] p-12 text-center shadow-xs space-y-4">
+        <div className="w-14 h-14 bg-forest/10 text-forest rounded-2xl flex items-center justify-center mx-auto">
+          <Cpu className="w-7 h-7" />
         </div>
-        <h2 className="text-2xl font-bold text-forest">No Simulation Results Yet</h2>
-        <p className="text-sm text-gray-600">
-          Run the transient thermal model to analyze indoor temperatures and heat loss paths.
+        <h2 className="text-xl font-bold text-forest">No Elmer FEM Simulation Results Yet</h2>
+        <p className="text-sm text-gray-600 max-w-md mx-auto">
+          Configure your shelter materials, climate boundary conditions, and solver parameters to execute a finite-element thermal analysis in ElmerSolver.
         </p>
         <button
           onClick={() => setActivePage('simulation')}
-          className="px-6 py-3 rounded-2xl bg-forest text-white font-bold text-sm shadow-md"
+          className="px-6 py-3 rounded-2xl bg-forest hover:bg-teal-dark text-white font-bold text-sm inline-flex items-center space-x-2 cursor-pointer"
         >
-          Go to Simulation
+          <Play className="w-4 h-4 fill-current" />
+          <span>Go to Elmer Simulation Runner</span>
         </button>
       </div>
     );
   }
 
-  const breakdown = simulationResult.heat_loss_breakdown;
-
-  const barData = [
-    { name: 'Roof', percent: breakdown.roof_percent, watts: breakdown.roof_watts, color: '#9A4E16' },
-    { name: 'Walls', percent: breakdown.walls_percent, watts: breakdown.walls_watts, color: '#0B6257' },
-    { name: 'Windows', percent: breakdown.windows_percent, watts: breakdown.windows_watts, color: '#3B82F6' },
-    { name: 'Ventilation / Infil', percent: breakdown.ventilation_percent, watts: breakdown.ventilation_watts, color: '#64748B' },
-    { name: 'Ground', percent: breakdown.ground_percent, watts: breakdown.ground_watts, color: '#A16207' },
-  ];
-
-  const handleOpenSuggestions = async () => {
-    await runComparison();
-    setIsComparisonOpen(true);
+  const handleCompare = async () => {
+    setCompareError(null);
+    try {
+      await runComparison();
+      setIsComparisonOpen(true);
+    } catch (err) {
+      setCompareError(err instanceof Error ? err.message : 'Unable to generate envelope comparison.');
+    }
   };
 
+  const simId = thermalResult?.simulation_id;
+  const indoorChartSeries = hourlySource
+    .map(p => (p as any).indoor_temp_c ?? (p as any).indoor_temp)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const meanIndoor: number | null =
+    indoorChartSeries.length > 0 && indoorChartSeries.length === hourlySource.length
+      ? indoorChartSeries.reduce((acc, v) => acc + v, 0) / indoorChartSeries.length
+      : typeof thermalResult?.mean_indoor_temp_c === 'number' && Number.isFinite(thermalResult.mean_indoor_temp_c)
+      ? thermalResult.mean_indoor_temp_c
+      : typeof simulationResult?.mean_indoor_temp === 'number' && Number.isFinite(simulationResult.mean_indoor_temp)
+      ? simulationResult.mean_indoor_temp
+      : null;
+
+  const isSteadyState = thermalResult?.simulation_type === 'steady_state';
+  const snapshot2am =
+    hourlySource.find(p => p.is_2am || p.hour === 2) ??
+    (isSteadyState && hourlySource.length === 1 ? hourlySource[0] : undefined);
+  const snapshotLabel = isSteadyState && snapshot2am ? `Snapshot @ ${snapshot2am.time_label}` : 'Critical 02:00 AM Indoor';
+  const snapshotTimeText = snapshot2am ? snapshot2am.time_label : '02:00';
+
+  const temp2am: number | null =
+    snapshot2am && typeof ((snapshot2am as any).indoor_temp_c ?? (snapshot2am as any).indoor_temp) === 'number'
+      ? Number((snapshot2am as any).indoor_temp_c ?? (snapshot2am as any).indoor_temp)
+      : !isSteadyState && typeof thermalResult?.indoor_temp_at_2am_c === 'number' && Number.isFinite(thermalResult.indoor_temp_at_2am_c)
+      ? thermalResult.indoor_temp_at_2am_c
+      : !isSteadyState && typeof simulationResult?.temp_at_2am === 'number' && Number.isFinite(simulationResult.temp_at_2am)
+      ? simulationResult.temp_at_2am
+      : null;
+  const out2am: number | null =
+    snapshot2am && typeof ((snapshot2am as any).outdoor_temp_c ?? (snapshot2am as any).outdoor_temp) === 'number'
+      ? Number((snapshot2am as any).outdoor_temp_c ?? (snapshot2am as any).outdoor_temp)
+      : !isSteadyState && typeof thermalResult?.outdoor_temp_at_2am_c === 'number' && Number.isFinite(thermalResult.outdoor_temp_at_2am_c)
+      ? thermalResult.outdoor_temp_at_2am_c
+      : !isSteadyState && typeof simulationResult?.outdoor_temp_at_2am === 'number' && Number.isFinite(simulationResult.outdoor_temp_at_2am)
+      ? simulationResult.outdoor_temp_at_2am
+      : null;
+
+  const peakLossKw: number | null =
+    typeof thermalResult?.peak_heat_loss_kw === 'number' && Number.isFinite(thermalResult.peak_heat_loss_kw)
+      ? thermalResult.peak_heat_loss_kw
+      : typeof simulationResult?.peak_heat_loss_kw === 'number' && Number.isFinite(simulationResult.peak_heat_loss_kw)
+      ? simulationResult.peak_heat_loss_kw
+      : null;
+  const totalLossKwh: number | null =
+    typeof thermalResult?.total_heat_loss_kwh === 'number' && Number.isFinite(thermalResult.total_heat_loss_kwh)
+      ? thermalResult.total_heat_loss_kwh
+      : typeof simulationResult?.total_heat_loss_kwh === 'number' && Number.isFinite(simulationResult.total_heat_loss_kwh)
+      ? simulationResult.total_heat_loss_kwh
+      : null;
+  const totalSolarKwh: number | null =
+    typeof thermalResult?.total_solar_gain_kwh === 'number' && Number.isFinite(thermalResult.total_solar_gain_kwh)
+      ? thermalResult.total_solar_gain_kwh
+      : typeof simulationResult?.total_solar_gain_kwh === 'number' && Number.isFinite(simulationResult.total_solar_gain_kwh)
+      ? simulationResult.total_solar_gain_kwh
+      : null;
+
+  const verdict = thermalResult?.comfort_verdict ?? simulationResult?.comfort_verdict ?? '';
+  const suggestions = thermalResult?.design_suggestions ?? simulationResult?.design_suggestions ?? [];
+
+  const nodalRange = thermalResult?.nodal_temperature_range_c;
+  const nodalMin: number | null =
+    nodalRange && typeof nodalRange.min_c === 'number' && Number.isFinite(nodalRange.min_c)
+      ? nodalRange.min_c
+      : null;
+  const nodalMax: number | null =
+    nodalRange && typeof nodalRange.max_c === 'number' && Number.isFinite(nodalRange.max_c)
+      ? nodalRange.max_c
+      : null;
+  const nodalTimeLabel: string | null =
+    (typeof nodalRange?.time_label === 'string' && nodalRange.time_label.trim()) ||
+    (typeof thermalResult?.timestep_metadata?.nodal_snapshot_time_label === 'string' &&
+      thermalResult.timestep_metadata.nodal_snapshot_time_label.trim()) ||
+    null;
+
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
-      
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-[#E2DFD2] pb-5">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+      {compareError && (
+        <div className="rounded-2xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900 font-semibold">
+          {compareError}
+        </div>
+      )}
+      {/* Header & Action Controls */}
+      <div className="bg-white rounded-3xl border border-[#E2DFD2] p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center space-x-2">
-            <span className="text-xs font-bold text-earth uppercase tracking-widest">
-              Performance Analysis
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-900 text-[11px] font-bold flex items-center space-x-1">
+              <Cpu className="w-3.5 h-3.5" />
+              <span>{thermalResult?.engine_used || 'Elmer FEM HeatSolve'}</span>
             </span>
-            <span className="text-gray-300">•</span>
-            <span className="text-xs text-forest font-semibold">{currentDesign.name}</span>
+            {thermalResult?.simulation_type && (
+              <span className="px-2.5 py-1 rounded-full bg-[#F1EFE6] text-forest text-[11px] font-bold uppercase">
+                {thermalResult.simulation_type === 'steady_state' ? 'Steady-State FEM' : 'Transient 24h FEM'}
+              </span>
+            )}
+            <span className="px-2.5 py-1 rounded-full bg-amber-50 border border-amber-200 text-earth text-[11px] font-bold">
+              {verdict}
+            </span>
           </div>
-          <h1 className="text-3xl font-extrabold text-forest mt-0.5 font-sans">
-            Thermal Performance
+          <h1 className="text-2xl font-bold text-forest mt-2">
+            Thermal Analysis: {thermalResult?.shelter_name || simulationResult?.design_name}
           </h1>
-          <p className="text-sm text-gray-600 mt-1">
-            24-hour diurnal thermal cycle results and envelope heat-loss pathways.
-          </p>
+          {thermalResult?.solver_metadata && (
+            <p className="text-xs text-gray-600 mt-1 font-mono">
+              Mesh: {thermalResult.solver_metadata.mesh_nodes.toLocaleString()} nodes,{' '}
+              {thermalResult.solver_metadata.mesh_elements.toLocaleString()} elements • Solved in{' '}
+              {thermalResult.solver_metadata.execution_time_sec}s
+              {thermalResult.solver_metadata.solver_version
+                ? ` • ${thermalResult.solver_metadata.solver_version}`
+                : ''}
+            </p>
+          )}
         </div>
 
-        {/* Top Actions */}
-        <div className="flex items-center space-x-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            onClick={() => setActivePage('simulation')}
+            className="px-4 py-2 rounded-xl border border-[#D5D3C5] bg-[#FAF8F2] hover:bg-white text-xs font-bold text-forest flex items-center space-x-1.5 cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>Configure / Re-run</span>
+          </button>
+          <button
+            onClick={() => setActivePage('design')}
+            className="px-4 py-2 rounded-xl border border-[#D5D3C5] bg-[#FAF8F2] hover:bg-white text-xs font-bold text-forest flex items-center space-x-1.5 cursor-pointer"
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>View 3D Thermal Contours</span>
+          </button>
+          <button
+            onClick={handleCompare}
+            disabled={isLoading}
+            className="px-4 py-2 rounded-xl bg-earth/10 border border-earth/30 hover:bg-earth/20 text-xs font-bold text-earth flex items-center space-x-1.5 cursor-pointer"
+          >
+            <GitCompare className="w-3.5 h-3.5" />
+            <span>Compare Envelope</span>
+          </button>
           <button
             onClick={() => setIsReportOpen(true)}
-            className="px-4 py-2.5 rounded-xl bg-white hover:bg-[#FAF9F5] text-forest border border-[#D5D3C5] font-bold text-xs shadow-2xs transition-all active:scale-95 flex items-center space-x-1.5"
+            className="px-4 py-2 rounded-xl bg-forest hover:bg-teal-dark text-white text-xs font-bold flex items-center space-x-1.5 cursor-pointer shadow-xs"
           >
-            <FileText className="w-4 h-4 text-earth" />
-            <span>Generate Design Report</span>
-          </button>
-
-          <button
-            onClick={handleOpenSuggestions}
-            className="px-5 py-2.5 rounded-xl bg-forest hover:bg-teal-dark text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center space-x-2"
-          >
-            <Sparkles className="w-4 h-4 text-solar" />
-            <span>See Design Suggestions</span>
+            <FileText className="w-3.5 h-3.5" />
+            <span>Engineering Report</span>
           </button>
         </div>
       </div>
 
-      {/* TRANSPARENCY NOTICE (As mandated by DRDO specifications) */}
-      <div className="bg-mint/40 border border-[#C8E6C9] p-4 rounded-2xl flex items-start space-x-3">
-        <Info className="w-5 h-5 text-forest shrink-0 mt-0.5" />
-        <div className="text-xs text-forest space-y-0.5">
-          <div className="flex items-center space-x-2">
-            <span className="font-bold uppercase tracking-wider text-[10px] bg-forest text-white px-2 py-0.5 rounded-md">
-              {simulationResult.engine_used}
-            </span>
-            <span className="text-gray-500 font-medium">SIH26051 Physics Engine</span>
+      {/* KPI Metrics Row */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white rounded-2xl border border-[#E2DFD2] p-5 shadow-xs">
+          <div className="flex items-center justify-between text-xs font-bold text-gray-500">
+            <span>Mean Indoor Temperature</span>
+            <Thermometer className="w-4 h-4 text-forest" />
           </div>
-          <p className="text-gray-600">
-            {simulationResult.transparency_disclaimer}
-          </p>
+          <div className="text-2xl font-bold text-forest mt-2">
+            {meanIndoor !== null ? `${meanIndoor.toFixed(2)}°C` : 'N/A'}
+          </div>
+          <div className="text-xs text-gray-500 mt-1">
+            {nodalMin !== null && nodalMax !== null
+              ? `Mesh nodal range${nodalTimeLabel ? ` (@ ${nodalTimeLabel})` : ''}: ${nodalMin.toFixed(1)}°C to ${nodalMax.toFixed(1)}°C`
+              : 'Mesh nodal range: Unavailable'}
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-[#E2DFD2] p-5 shadow-xs">
+          <div className="flex items-center justify-between text-xs font-bold text-gray-500">
+            <span>{snapshotLabel}</span>
+            <Activity className="w-4 h-4 text-sky-700" />
+          </div>
+          <div className="text-2xl font-bold text-sky-900 mt-2">
+            {temp2am !== null ? `${temp2am.toFixed(2)}°C` : 'N/A'}
+          </div>
+          <div className="text-xs text-gray-500 mt-1">
+            {temp2am !== null && out2am !== null
+              ? `Outdoor @ ${snapshotTimeText}: ${out2am.toFixed(1)}°C (ΔT ${(temp2am - out2am).toFixed(1)} K)`
+              : `Outdoor @ ${snapshotTimeText}: Unavailable`}
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-[#E2DFD2] p-5 shadow-xs">
+          <div className="flex items-center justify-between text-xs font-bold text-gray-500">
+            <span>Envelope Heat Loss</span>
+            <Flame className="w-4 h-4 text-earth" />
+          </div>
+          <div className="text-2xl font-bold text-earth mt-2">
+            {peakLossKw !== null ? `${peakLossKw.toFixed(2)} kW` : 'N/A'}
+          </div>
+          <div className="text-xs text-gray-500 mt-1">
+            {totalLossKwh !== null
+              ? totalLossKwh > 0
+                ? `24h total loss: ${totalLossKwh.toFixed(2)} kWh`
+                : 'Net heat gain across envelope'
+              : 'Heat loss data unavailable'}
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-[#E2DFD2] p-5 shadow-xs">
+          <div className="flex items-center justify-between text-xs font-bold text-gray-500">
+            <span>Passive Solar &amp; Storage</span>
+            <Sun className="w-4 h-4 text-amber-600" />
+          </div>
+          <div className="text-2xl font-bold text-forest mt-2">
+            {totalSolarKwh !== null ? `${totalSolarKwh.toFixed(2)} kWh` : 'N/A'}
+          </div>
+          <div className="text-xs text-gray-500 mt-1">
+            {thermalResult
+              ? `Damping: ${thermalResult.thermal_damping_ratio.toFixed(2)} • Lag: ${thermalResult.thermal_lag_hours.toFixed(1)}h`
+              : 'Glazing passive gain'}
+          </div>
         </div>
       </div>
 
-      {/* 4 PRIMARY RESULT CARDS */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-        
-        {/* CARD 1: Indoor Temperature (Mean) */}
-        <div className="bg-white rounded-3xl p-6 border border-[#E2DFD2] shadow-sm flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-gray-500">
-              Mean Indoor Temp
-            </span>
-            <div className="w-9 h-9 rounded-xl bg-mint flex items-center justify-center text-forest">
-              <Thermometer className="w-5 h-5" />
-            </div>
+      {/* Elmer Artifacts & Weather Provenance */}
+      {simId && (
+        <div className="bg-[#FAF8F2] rounded-2xl border border-[#E2DFD2] p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="text-xs text-gray-700">
+            <span className="font-bold text-forest">ElmerSolver Case Artifacts:</span>{' '}
+            Download raw FEM mesh results, VTU field data, solver input file, and log for job{' '}
+            <span className="font-mono font-semibold">{simId}</span>.
+            {thermalResult?.weather_provenance?.source_type && (
+              <span className="ml-2 text-gray-500">
+                (Weather: {String(thermalResult.weather_provenance.source_type)})
+              </span>
+            )}
           </div>
-          <div className="mt-4">
-            <div className="text-3xl font-extrabold text-forest font-sans">
-              {simulationResult.mean_indoor_temp}°C
-            </div>
-            <p className="text-xs text-gray-500 mt-1">
-              Range: {simulationResult.min_indoor_temp}°C to {simulationResult.max_indoor_temp}°C
-            </p>
-          </div>
-        </div>
-
-        {/* CARD 2: Temperature at 2 AM (Critical cold hour) */}
-        <div className="bg-white rounded-3xl p-6 border border-[#E2DFD2] shadow-sm flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-gray-500">
-              Temperature at 2 AM
-            </span>
-            <div className="w-9 h-9 rounded-xl bg-soft-blue flex items-center justify-center text-[#1E3A8A]">
-              <Moon className="w-5 h-5" />
-            </div>
-          </div>
-          <div className="mt-4">
-            <div className="text-3xl font-extrabold text-forest font-sans">
-              {simulationResult.temp_at_2am}°C
-            </div>
-            <p className="text-xs text-gray-500 mt-1">
-              Outdoor: <strong className="text-blue-600">{simulationResult.outdoor_temp_at_2am}°C</strong> (Delta: +{(simulationResult.temp_at_2am - simulationResult.outdoor_temp_at_2am).toFixed(1)}°C)
-            </p>
-          </div>
-        </div>
-
-        {/* CARD 3: Total / Peak Heat Loss */}
-        <div className="bg-white rounded-3xl p-6 border border-[#E2DFD2] shadow-sm flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-gray-500">
-              Peak Heat Loss
-            </span>
-            <div className="w-9 h-9 rounded-xl bg-solar/30 flex items-center justify-center text-earth">
-              <Snowflake className="w-5 h-5" />
-            </div>
-          </div>
-          <div className="mt-4">
-            <div className="text-3xl font-extrabold text-earth font-sans">
-              {simulationResult.peak_heat_loss_kw} kW
-            </div>
-            <p className="text-xs text-gray-500 mt-1">
-              Total 24h Loss: <strong>{simulationResult.total_heat_loss_kwh} kWh</strong>
-            </p>
-          </div>
-        </div>
-
-        {/* CARD 4: Solar Heat Gain */}
-        <div className="bg-white rounded-3xl p-6 border border-[#E2DFD2] shadow-sm flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-gray-500">
-              Solar Heat Gain
-            </span>
-            <div className="w-9 h-9 rounded-xl bg-solar flex items-center justify-center text-[#B45309]">
-              <Sun className="w-5 h-5" />
-            </div>
-          </div>
-          <div className="mt-4">
-            <div className="text-3xl font-extrabold text-forest font-sans">
-              {simulationResult.total_solar_gain_kwh} kWh
-            </div>
-            <p className="text-xs text-gray-500 mt-1">
-              Thermal Damping: <strong>{Math.round(simulationResult.thermal_damping_ratio * 100)}%</strong>
-            </p>
-          </div>
-        </div>
-
-      </div>
-
-      {/* MAIN GRAPH: INDOOR vs OUTDOOR TEMPERATURE (24 Hours) */}
-      <div className="bg-white rounded-3xl p-6 sm:p-8 border border-[#E2DFD2] shadow-sm space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-          <div>
-            <h2 className="text-xl font-bold text-forest font-sans">
-              Indoor vs. Outdoor Temperature (24-Hour Cycle)
-            </h2>
-            <p className="text-xs text-gray-500 mt-0.5">
-              Identifies the critical nighttime hours when the shelter loses heat and requires thermal buffering.
-            </p>
-          </div>
-
-          <div className="flex items-center space-x-4 text-xs font-semibold">
-            <div className="flex items-center space-x-1.5">
-              <span className="w-3 h-3 rounded-full bg-forest" />
-              <span>Indoor Temp (°C)</span>
-            </div>
-            <div className="flex items-center space-x-1.5">
-              <span className="w-3 h-3 rounded-full bg-[#3B82F6]" />
-              <span>Outdoor Temp (°C)</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Matplotlib Diurnal Temperature Curve */}
-        <div className="w-full h-80 pt-4 flex items-center justify-center">
-          {graphLoading && !graphUrl && (
-            <div className="flex flex-col items-center justify-center space-y-2 text-forest/70">
-              <div className="w-8 h-8 border-3 border-forest border-t-transparent rounded-full animate-spin" />
-              <span className="text-xs font-semibold">Generating Matplotlib graph...</span>
-            </div>
-          )}
-          {graphError && (
-            <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-red-700 text-xs text-center space-y-1">
-              <p className="font-semibold">Graph generation failed</p>
-              <p className="text-[11px] text-red-600">{graphError}</p>
-            </div>
-          )}
-          {graphUrl && (
-            <img
-              src={graphUrl}
-              alt="Indoor vs. Outdoor Temperature (24-Hour Cycle)"
-              className="w-full h-full object-contain rounded-2xl"
-            />
-          )}
-        </div>
-
-        {/* Explanatory Caption */}
-        <div className="bg-[#FAF9F5] p-3.5 rounded-2xl border border-[#EBE8DC] flex items-center justify-between text-xs text-gray-600">
-          <span>
-            💡 <strong>Observation:</strong> The shelter temperature drops during night hours (20:00 to 06:00), reaching its minimum at <strong>2 AM ({simulationResult.temp_at_2am}°C)</strong>.
-          </span>
-          <span className="text-forest font-bold shrink-0 ml-2">Thermal Lag: ~{simulationResult.thermal_lag_hours}h</span>
-        </div>
-      </div>
-
-      {/* HEAT LOSS BREAKDOWN ("Where is the heat going?") */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-        
-        {/* Left: Horizontal Bar Chart (7 cols) */}
-        <div className="lg:col-span-7 bg-white rounded-3xl p-6 sm:p-8 border border-[#E2DFD2] shadow-sm space-y-6">
-          <div>
-            <span className="text-xs font-bold uppercase tracking-widest text-earth">Envelope Pathways</span>
-            <h2 className="text-xl font-bold text-forest font-sans mt-0.5">
-              Where is the heat going?
-            </h2>
-            <p className="text-xs text-gray-500 mt-1">
-              Component-wise breakdown of conductive, convective, and air infiltration heat loss.
-            </p>
-          </div>
-
-          <div className="space-y-4">
-            {barData.map((item, idx) => (
-              <div key={idx} className="space-y-1.5">
-                <div className="flex justify-between text-xs font-bold">
-                  <span className="text-gray-700">{item.name}</span>
-                  <span className="text-forest">{item.percent}%</span>
-                </div>
-                <div className="w-full bg-[#EFECE0] h-3.5 rounded-full overflow-hidden">
-                  <div
-                    className="h-full rounded-full transition-all duration-500 ease-out"
-                    style={{ width: `${item.percent}%`, backgroundColor: item.color }}
-                  />
-                </div>
-              </div>
+          <div className="flex flex-wrap gap-2">
+            {(['vtu', 'scalars', 'sif', 'log', 'json'] as const).map(art => (
+              <a
+                key={art}
+                href={getThermalSimulationDownloadUrl(simId, art)}
+                target="_blank"
+                rel="noreferrer"
+                title={art === 'sif' ? 'Download shelter.sif' : art === 'scalars' ? 'Download scalars.dat' : undefined}
+                className="px-2.5 py-1 rounded-lg bg-white border border-[#D5D3C5] hover:border-forest text-[11px] font-bold text-forest inline-flex items-center space-x-1"
+              >
+                <Download className="w-3 h-3" />
+                <span className="uppercase">{art}</span>
+              </a>
             ))}
           </div>
+        </div>
+      )}
 
-          {/* Dominant loss callout */}
-          <div className="bg-soft-blue/50 border border-[#BBDDFF] p-4 rounded-2xl text-xs text-[#1E3A8A] flex items-start justify-between">
+      {/* Hourly Profile Graph */}
+      <div className="bg-white rounded-3xl border border-[#E2DFD2] p-6 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-forest">
+              {thermalResult?.simulation_type === 'steady_state'
+                ? 'Hourly Boundary Profile & Equilibrium Evaluation'
+                : '24-Hour Transient Indoor vs. Outdoor Thermal Profile'}
+            </h2>
+            <p className="text-xs text-gray-500">
+              Computed from ElmerSolver boundary probes across indoor air volume, walls, and roof.
+            </p>
+          </div>
+          {thermalResult && (
+            <div className="text-xs text-gray-600 font-semibold">
+              Area-Avg Flux — Wall: {thermalResult.mean_wall_heat_flux_w_m2.toFixed(1)} W/m² • Roof:{' '}
+              {thermalResult.mean_roof_heat_flux_w_m2.toFixed(1)} W/m²
+            </div>
+          )}
+        </div>
+
+        {!hourlyValidationError && graphUrl ? (
+          <img
+            src={graphUrl}
+            alt="Elmer FEM 24-Hour Indoor and Outdoor Temperature Chart"
+            className="w-full h-auto rounded-2xl border border-[#E8E6DB]"
+          />
+        ) : hourlyValidationError || graphError ? (
+          <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+            Chart unavailable: {hourlyValidationError || graphError}
+          </div>
+        ) : (
+          <div className="p-8 text-center text-xs text-gray-500 bg-[#FAF8F2] rounded-2xl">
+            Rendering Matplotlib thermal profile from Elmer output...
+          </div>
+        )}
+      </div>
+
+      {/* Surface-Wise Thermal Performance Table */}
+      {thermalResult && (
+        <div className="bg-white rounded-3xl border border-[#E2DFD2] p-6 shadow-xs space-y-4">
+          <div className="flex items-center justify-between">
             <div>
-              <p className="font-bold text-sm">
-                Your largest heat-loss path is the {breakdown.dominant_path}.
-              </p>
-              <p className="mt-0.5 text-gray-600">
-                Targeting this specific envelope component will give the highest thermal comfort return.
+              <h2 className="text-base font-bold text-forest">Surface-Wise Heat Transfer Breakdown</h2>
+              <p className="text-xs text-gray-500">
+                Area-averaged normal flux and surface-integrated transfer Q = ∫(q·n) dA from Elmer FluxSolver (+ loss, − gain); 1D steady-state U-value shown for reference.
               </p>
             </div>
-            
             <button
-              onClick={handleOpenSuggestions}
-              className="shrink-0 px-4 py-2 rounded-xl bg-forest hover:bg-teal-dark text-white font-bold text-xs shadow-xs transition-all flex items-center space-x-1 ml-4"
+              onClick={() => setActivePage('design')}
+              className="text-xs font-bold text-forest hover:text-earth inline-flex items-center space-x-1 cursor-pointer"
             >
-              <span>See Suggestions</span>
+              <span>Inspect on 3D Model</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
-        </div>
 
-        {/* Right: Design Suggestions Box (5 cols) */}
-        <div className="lg:col-span-5 bg-white rounded-3xl p-6 sm:p-8 border border-[#E2DFD2] shadow-sm space-y-5">
+          {thermalResult.surface_performance.length > 0 ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#E2DFD2] text-gray-500 uppercase text-[10px]">
+                    <th className="py-2.5 pr-4">Surface</th>
+                    <th className="py-2.5 px-3">Area (m²)</th>
+                    <th className="py-2.5 px-3">Thickness (m)</th>
+                    <th className="py-2.5 px-3">U-Value (W/m²K)</th>
+                    <th className="py-2.5 px-3">Ext Temp (°C)</th>
+                    <th className="py-2.5 px-3">Int Temp (°C)</th>
+                    <th className="py-2.5 px-3">Flux (W/m²)</th>
+                    <th className="py-2.5 px-3">Transfer (W)</th>
+                    <th className="py-2.5 pl-3">Transfer Share</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F0EFE6]">
+                  {thermalResult.surface_performance.map(surf => (
+                    <tr key={surf.surface_id} className="hover:bg-[#FAF8F2]">
+                      <td className="py-2.5 pr-4 font-bold text-forest">{surf.name}</td>
+                      <td className="py-2.5 px-3">{surf.area_m2.toFixed(1)}</td>
+                      <td className="py-2.5 px-3">{surf.thickness_m.toFixed(3)}</td>
+                      <td className="py-2.5 px-3">{surf.u_value_w_m2k.toFixed(2)}</td>
+                      <td className="py-2.5 px-3 font-mono">{surf.mean_exterior_temp_c.toFixed(2)}°C</td>
+                      <td className="py-2.5 px-3 font-mono">{surf.mean_interior_temp_c.toFixed(2)}°C</td>
+                      <td className="py-2.5 px-3 font-mono">{surf.heat_flux_w_m2.toFixed(2)}</td>
+                      <td className="py-2.5 px-3 font-mono">{surf.heat_transfer_w.toFixed(1)}</td>
+                      <td className="py-2.5 pl-3 font-bold text-earth">{surf.heat_loss_percent.toFixed(1)}%</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              Surface-wise heat transfer breakdown is unavailable for this simulation.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Material-Wise Thermal Performance Table */}
+      {thermalResult && thermalResult.material_performance.length > 0 && (
+        <div className="bg-white rounded-3xl border border-[#E2DFD2] p-6 shadow-xs space-y-4">
           <div className="flex items-center space-x-2">
-            <Sparkles className="w-5 h-5 text-earth" />
-            <h3 className="text-lg font-bold text-forest font-sans">
-              Physics-Based Design Suggestions
-            </h3>
+            <ShieldCheck className="w-4 h-4 text-forest" />
+            <h2 className="text-base font-bold text-forest">Material-Wise Thermophysical Contribution</h2>
           </div>
 
-          <div className="space-y-3">
-            {simulationResult.design_suggestions.map((sug, i) => (
-              <div key={i} className="p-3.5 rounded-2xl bg-[#FAF9F5] border border-[#EBE8DC] flex items-start space-x-3 text-xs">
-                <span className="w-5 h-5 rounded-full bg-mint text-forest font-bold flex items-center justify-center shrink-0 mt-0.5">
-                  {i + 1}
-                </span>
-                <p className="text-gray-700 leading-relaxed font-medium">
-                  {sug}
-                </p>
-              </div>
-            ))}
-          </div>
-
-          <div className="pt-2">
-            <button
-              onClick={handleOpenSuggestions}
-              className="w-full py-3.5 rounded-2xl bg-forest hover:bg-teal-dark text-white font-bold text-xs shadow-md transition-all active:scale-95 flex items-center justify-center space-x-2"
-            >
-              <Sparkles className="w-4 h-4 text-solar" />
-              <span>Compare Current vs. Improved Design</span>
-            </button>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-[#E2DFD2] text-gray-500 uppercase text-[10px]">
+                  <th className="py-2.5 pr-4">Component</th>
+                  <th className="py-2.5 px-3">Material</th>
+                  <th className="py-2.5 px-3">Thickness (m)</th>
+                  <th className="py-2.5 px-3">k (W/m·K)</th>
+                  <th className="py-2.5 px-3">ρ (kg/m³)</th>
+                  <th className="py-2.5 px-3">Cₚ (J/kg·K)</th>
+                  <th className="py-2.5 px-3">R (m²K/W)</th>
+                  <th className="py-2.5 pl-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F0EFE6]">
+                {thermalResult.material_performance.map(mat => (
+                  <tr key={`${mat.component}-${mat.material_id}`} className="hover:bg-[#FAF8F2]">
+                    <td className="py-2.5 pr-4 font-bold text-forest capitalize">{mat.component}</td>
+                    <td className="py-2.5 px-3 font-semibold">{mat.material_name}</td>
+                    <td className="py-2.5 px-3">{mat.thickness_m.toFixed(3)}</td>
+                    <td className="py-2.5 px-3 font-mono">{mat.conductivity_w_mk.toFixed(3)}</td>
+                    <td className="py-2.5 px-3 font-mono">{mat.density_kg_m3.toFixed(0)}</td>
+                    <td className="py-2.5 px-3 font-mono">{mat.specific_heat_j_kgk.toFixed(0)}</td>
+                    <td className="py-2.5 px-3 font-mono font-bold text-forest">
+                      {mat.thermal_resistance_m2k_w.toFixed(3)}
+                    </td>
+                    <td className="py-2.5 pl-3">
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                        {mat.verification_status}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
+      )}
 
-      </div>
-
+      {/* Design Suggestions */}
+      {suggestions.length > 0 && (
+        <div className="bg-white rounded-3xl border border-[#E2DFD2] p-6 shadow-xs space-y-3">
+          <div className="flex items-center space-x-2 text-forest font-bold text-base">
+            <Sparkles className="w-4 h-4 text-earth" />
+            <h2>Elmer FEM Engineering Recommendations</h2>
+          </div>
+          <ul className="space-y-2 text-xs text-gray-700 list-disc pl-5">
+            {suggestions.map((s, idx) => (
+              <li key={idx}>{s}</li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
 };

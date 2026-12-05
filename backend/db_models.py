@@ -22,12 +22,22 @@ class ClimateModel(Base):
     altitude_m = Column(Float, nullable=False)
     description = Column(Text, nullable=True)
     latitude = Column(Float, nullable=False)
+    longitude = Column(Float, nullable=True)
     design_day = Column(String(100), nullable=False)
     hourly_outdoor_temp = Column(JSON, nullable=False)
+    hourly_relative_humidity = Column(JSON, nullable=True)
     hourly_solar_irradiance = Column(JSON, nullable=False)
+    hourly_dni = Column(JSON, nullable=True)
+    hourly_dhi = Column(JSON, nullable=True)
     hourly_wind_speed = Column(JSON, nullable=False)
+    hourly_wind_direction = Column(JSON, nullable=True)
     ground_temp = Column(Float, nullable=False)
     recommended_focus = Column(Text, nullable=True)
+    data_type = Column(String(50), default="typical_meteorological")  # 'live_weather' | 'historical_observations' | 'typical_meteorological'
+    source_name = Column(String(150), nullable=True)
+    source_reference = Column(String(255), nullable=True)
+    observation_period = Column(String(150), nullable=True)
+    verification_status = Column(String(50), default="verified")
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -39,19 +49,33 @@ class MaterialModel(Base):
     name = Column(String(150), nullable=False)
     category = Column(String(50), nullable=False)
     material_type = Column(String(50), nullable=False, index=True)  # 'wall', 'roof', 'insulation', 'glazing'
+    material_family = Column(String(80), nullable=True, index=True)  # e.g. 'RCC Concrete', 'Stone', 'Sun-Dried Mud Blocks', 'Adobe', 'Bamboo', 'Brick', 'Timber', 'Thermal Insulation'
+    grade_variant = Column(String(150), nullable=True)
+    moisture_level = Column(String(100), nullable=True)
+    manufacturing_process = Column(String(150), nullable=True)
     is_local_earth = Column(Boolean, default=False)
     description = Column(Text, nullable=True)
     thickness_m = Column(Float, nullable=True)
     conductivity_w_mk = Column(Float, nullable=True)
     density_kg_m3 = Column(Float, nullable=True)
     specific_heat_j_kgk = Column(Float, nullable=True)
+    thermal_resistance_m2k_w = Column(Float, nullable=True)
     solar_absorptance = Column(Float, nullable=True)
+    thermal_absorptance = Column(Float, nullable=True)
     emissivity = Column(Float, nullable=True)
     u_value_w_m2k = Column(Float, nullable=True)
     u_reduction_factor = Column(Float, nullable=True)
     u_value = Column(Float, nullable=True)
     shgc = Column(Float, nullable=True)
     thermal_mass_rating = Column(String(100), nullable=True)
+    moisture_properties = Column(JSON, nullable=True)
+    structural_strength = Column(JSON, nullable=True)
+    durability_properties = Column(JSON, nullable=True)
+    property_records = Column(JSON, nullable=True)
+    verification_status = Column(String(50), default="verified")  # 'verified' | 'partial' | 'pending_architect_verification' | 'unavailable'
+    datasheet_filename = Column(String(255), nullable=True)
+    datasheet_path = Column(String(500), nullable=True)
+    uploaded_by_user_id = Column(String(100), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -93,7 +117,27 @@ class ShelterModel(Base):
 
     floorplans = relationship("FloorPlanModel", back_populates="shelter", cascade="all, delete-orphan", foreign_keys="FloorPlanModel.shelter_id")
     simulations = relationship("SimulationModel", back_populates="shelter", cascade="all, delete-orphan")
+    thermal_simulations = relationship("ThermalSimulationModel", back_populates="shelter", cascade="all, delete-orphan")
     reports = relationship("DesignReportModel", back_populates="shelter", cascade="all, delete-orphan")
+
+
+class ThermalSimulationModel(Base):
+    __tablename__ = "thermal_simulations"
+
+    simulation_id = Column(String(100), primary_key=True, index=True)
+    user_id = Column(String(100), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    shelter_id = Column(String(100), ForeignKey("shelters.id", ondelete="CASCADE"), nullable=False, index=True)
+    simulation_type = Column(String(50), nullable=False)  # 'steady_state' | 'transient'
+    simulation_status = Column(String(50), nullable=False, default="queued")  # 'queued' | 'running' | 'completed' | 'failed'
+    input_parameters = Column(JSON, nullable=True)
+    weather_conditions = Column(JSON, nullable=True)
+    material_configuration = Column(JSON, nullable=True)
+    result_location = Column(String(500), nullable=True)
+    solver_log_location = Column(String(500), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    completed_at = Column(DateTime, nullable=True)
+
+    shelter = relationship("ShelterModel", back_populates="thermal_simulations")
 
 
 class SimulationModel(Base):

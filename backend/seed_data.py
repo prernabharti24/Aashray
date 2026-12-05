@@ -1,49 +1,39 @@
 import os
-import json
 from .database import SessionLocal, init_db
 from . import crud
 from .models import ShelterDesign
+from .material_service import get_verified_materials_catalog
+from .weather_service import get_verified_reference_climates
+
 
 def seed_database():
     print("Initializing MySQL database schema...")
     init_db()
 
-    data_dir = os.path.join(os.path.dirname(__file__), "data_backup")
-    if not os.path.exists(data_dir):
-        data_dir = os.path.join(os.path.dirname(__file__), "data")
-
-    climates_path = os.path.join(data_dir, "climates.json")
-    materials_path = os.path.join(data_dir, "materials.json")
-
     db = SessionLocal()
     try:
-        # 1. Seed Climates
-        if os.path.exists(climates_path):
-            with open(climates_path, "r", encoding="utf-8") as f:
-                climates = json.load(f)
-            for c in climates:
-                crud.create_climate(db, c)
-            print(f"Seeded {len(climates)} climates into MySQL.")
+        # 1. Seed Verified Meteorological Reference Climates
+        climates = get_verified_reference_climates()
+        for c in climates:
+            crud.create_climate(db, c)
+        print(f"Seeded {len(climates)} verified meteorological climates into MySQL.")
 
-        # 2. Seed Materials
-        if os.path.exists(materials_path):
-            with open(materials_path, "r", encoding="utf-8") as f:
-                materials = json.load(f)
-
-            count_mats = 0
-            for w in materials.get("wall_materials", []):
-                crud.create_material(db, w, material_type="wall")
-                count_mats += 1
-            for r in materials.get("roof_materials", []):
-                crud.create_material(db, r, material_type="roof")
-                count_mats += 1
-            for i in materials.get("insulation_materials", []):
-                crud.create_material(db, i, material_type="insulation")
-                count_mats += 1
-            for g in materials.get("glazing_types", []):
-                crud.create_material(db, g, material_type="glazing")
-                count_mats += 1
-            print(f"Seeded {count_mats} materials into MySQL.")
+        # 2. Seed Verified Engineering Material Database (NIST SRD 81, BEE ECBC, BIS SP 41, ASHRAE, INBAR)
+        catalog = get_verified_materials_catalog()
+        count_mats = 0
+        for w in catalog.get("wall_materials", []):
+            crud.create_material(db, w, material_type="wall")
+            count_mats += 1
+        for r in catalog.get("roof_materials", []):
+            crud.create_material(db, r, material_type="roof")
+            count_mats += 1
+        for i in catalog.get("insulation_materials", []):
+            crud.create_material(db, i, material_type="insulation")
+            count_mats += 1
+        for g in catalog.get("glazing_types", []):
+            crud.create_material(db, g, material_type="glazing")
+            count_mats += 1
+        print(f"Seeded {count_mats} verified engineering materials into MySQL.")
 
         # 3. Seed Default Shelter
         default_shelter = ShelterDesign(
@@ -70,10 +60,15 @@ def seed_database():
         db_climates = crud.get_climates(db)
         db_materials = crud.get_materials_dict(db)
         db_shelters = crud.get_all_shelters(db)
-        print(f"Verification: {len(db_climates)} climates, {sum(len(v) for v in db_materials.values())} materials, {len(db_shelters)} shelters in MySQL.")
+        print(
+            f"Verification: {len(db_climates)} climates, "
+            f"{sum(len(v) for v in db_materials.values())} materials, "
+            f"{len(db_shelters)} shelters in MySQL."
+        )
 
     finally:
         db.close()
+
 
 if __name__ == "__main__":
     seed_database()

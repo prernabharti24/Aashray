@@ -336,21 +336,28 @@ export const LiveWeatherIndicator: React.FC = () => {
       const handleFallback = async (reasonNotice?: string) => {
         const fallback = getProjectFallback();
         let currentW: any = null;
+        let sourceKind: 'live_api' | 'tmy_reference' | 'unavailable' = 'live_api';
         try {
           currentW = await fetchOpenMeteo(fallback.lat, fallback.lon);
         } catch {
-          // If completely offline or API unreachable, use estimate from active climate
           const activeClimate = climates?.find(c => c.id === (currentDesign?.location_id || 'ladakh'));
-          const currentHour = new Date().getHours();
-          const estTemp = activeClimate?.hourly_outdoor_temp?.[currentHour] ?? 24;
-          currentW = {
-            temperature_2m: estTemp,
-            apparent_temperature: estTemp,
-            weather_code: 0,
-            is_day: currentHour >= 6 && currentHour <= 18 ? 1 : 0,
-            relative_humidity_2m: 45,
-            wind_speed_10m: activeClimate?.hourly_wind_speed?.[currentHour] ?? 5,
-          };
+          if (activeClimate) {
+            sourceKind = 'tmy_reference';
+            const currentHour = new Date().getHours();
+            const estTemp = activeClimate.hourly_outdoor_temp?.[currentHour] ?? null;
+            currentW = {
+              temperature_2m: estTemp,
+              apparent_temperature: estTemp,
+              weather_code: 0,
+              is_day: currentHour >= 6 && currentHour <= 18 ? 1 : 0,
+              relative_humidity_2m: activeClimate.hourly_relative_humidity?.[currentHour] ?? null,
+              wind_speed_10m: activeClimate.hourly_wind_speed?.[currentHour] != null
+                ? Number((activeClimate.hourly_wind_speed[currentHour] * 3.6).toFixed(1))
+                : null,
+            };
+          } else {
+            sourceKind = 'unavailable';
+          }
         }
 
         const stateAbbr = formatStateAbbr(fallback.state);
@@ -361,19 +368,25 @@ export const LiveWeatherIndicator: React.FC = () => {
           state: fallback.state,
           compactLocation: compact,
           fullLocation: fallback.region ? `${fallback.city}, ${fallback.region}` : fallback.city,
-          temperature: currentW ? Math.round(currentW.temperature_2m) : null,
-          apparentTemperature: currentW?.apparent_temperature !== undefined ? Math.round(currentW.apparent_temperature) : null,
+          temperature: currentW?.temperature_2m != null ? Math.round(currentW.temperature_2m) : null,
+          apparentTemperature: currentW?.apparent_temperature != null ? Math.round(currentW.apparent_temperature) : null,
           weatherCode: currentW?.weather_code ?? 0,
           isDay: currentW?.is_day === 1,
-          humidity: currentW?.relative_humidity_2m !== undefined ? Math.round(currentW.relative_humidity_2m) : null,
-          windSpeed: currentW?.wind_speed_10m !== undefined ? Math.round(currentW.wind_speed_10m * 10) / 10 : null,
+          humidity: currentW?.relative_humidity_2m != null ? Math.round(currentW.relative_humidity_2m) : null,
+          windSpeed: currentW?.wind_speed_10m != null ? Math.round(currentW.wind_speed_10m * 10) / 10 : null,
           isLive: false,
           lastUpdated: new Date(),
           coords: { lat: fallback.lat, lon: fallback.lon },
         });
 
-        if (reasonNotice) {
-          setErrorNotice(reasonNotice);
+        const prefix =
+          sourceKind === 'tmy_reference'
+            ? 'Live API unreachable — showing TMY/EPW reference values.'
+            : sourceKind === 'unavailable'
+            ? 'Weather data unavailable — please upload an .epw file.'
+            : reasonNotice;
+        if (prefix) {
+          setErrorNotice(prefix);
         }
         setIsLoading(false);
         setIsRefreshing(false);

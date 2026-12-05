@@ -5,7 +5,6 @@ import {
   Compass,
   Thermometer,
   BarChart2,
-  Info,
   LogIn,
   LogOut,
   LayoutDashboard,
@@ -40,7 +39,7 @@ export const Navbar: React.FC = () => {
     { id: 'design', label: 'Design', icon: Compass },
     { id: 'simulation', label: 'Simulation', icon: Thermometer },
     { id: 'results', label: 'Results', icon: BarChart2, highlight: hasSimulated },
-    { id: 'about', label: 'About', icon: Info },
+    // { id: 'about', label: 'About', icon: Info },
   ];
 
   return (

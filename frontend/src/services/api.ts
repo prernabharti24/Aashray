@@ -2,13 +2,16 @@ import type {
   ShelterDesign,
   Climate,
   MaterialsDB,
-  SimulationResult,
+  MaterialItem,
   ComparisonResponse,
   FloorPlanAnalysisResponse,
   ArchitectProfile,
   ProjectSummary,
   ProjectDetailResponse,
-  CreateProjectInput
+  CreateProjectInput,
+  ThermalSimulationResult,
+  ThermalSimulationStatus,
+  ElmerHealthStatus
 } from '../types';
 
 const API_BASE = 'http://localhost:8000/api';
@@ -379,41 +382,92 @@ export async function fetchMaterials(): Promise<MaterialsDB> {
   return DEFAULT_MATERIALS;
 }
 
-export async function runSimulationApi(
-  design: ShelterDesign,
-  initialTemp?: number,
-  engineType: string = "reduced_order"
-): Promise<SimulationResult> {
-  try {
-    const res = await fetch(`${API_BASE}/simulate`, {
-      method: "POST",
-      headers: getAuthHeaders(),
-      body: JSON.stringify({
-        design,
-        initial_temp_c: initialTemp,
-        engine_type: engineType,
-        duration_hours: 24
-      })
-    });
-    if (res.ok) return await res.json();
-  } catch (e) {
-    console.warn("Backend API unavailable, computing client-side transient physics", e);
+export async function checkElmerHealthApi(): Promise<ElmerHealthStatus> {
+  const res = await fetch(`${API_BASE}/thermal-simulation/health`);
+  if (!res.ok) {
+    throw new Error(`Failed to check Elmer FEM status (${res.status})`);
   }
-  return runClientTransientSimulation(design, initialTemp);
+  return res.json();
+}
+
+export async function runThermalSimulationApi(params: {
+  design: ShelterDesign;
+  simulationType: 'steady_state' | 'transient';
+  wallThicknessM?: number;
+  roofThicknessM?: number;
+  insulationThicknessM?: number;
+  initialTempC?: number;
+  steadyStateHour?: number;
+  activeClimate?: Climate;
+  runInBackground?: boolean;
+}): Promise<ThermalSimulationResult | { simulation_id: string; status: string }> {
+  const { design, simulationType, wallThicknessM, roofThicknessM, insulationThicknessM, initialTempC, steadyStateHour, activeClimate, runInBackground } = params;
+  const res = await fetch(`${API_BASE}/thermal-simulation/run`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({
+      design,
+      simulation_type: simulationType,
+      wall_thickness_m: wallThicknessM,
+      roof_thickness_m: roofThicknessM,
+      insulation_thickness_m: insulationThicknessM,
+      initial_temp_c: initialTempC,
+      steady_state_hour: steadyStateHour ?? 2,
+      time_step_sec: 3600,
+      duration_hours: 24,
+      climate_override: activeClimate && activeClimate.id === design.location_id ? activeClimate : undefined,
+      run_in_background: Boolean(runInBackground)
+    })
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const detail = errBody?.detail;
+    const msg = typeof detail === 'object' ? (detail.message || JSON.stringify(detail)) : (detail || `Elmer FEM simulation failed (${res.status}).`);
+    const err: any = new Error(msg);
+    err.code = typeof detail === 'object' ? detail.error_code : 'ELMER_ERROR';
+    err.detail = detail;
+    throw err;
+  }
+  return res.json();
+}
+
+export async function getThermalSimulationStatusApi(simulationId: string): Promise<ThermalSimulationStatus> {
+  const res = await fetch(`${API_BASE}/thermal-simulation/${encodeURIComponent(simulationId)}/status`);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Elmer simulation status (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function getThermalSimulationResultsApi(simulationId: string): Promise<ThermalSimulationResult> {
+  const res = await fetch(`${API_BASE}/thermal-simulation/${encodeURIComponent(simulationId)}/results`);
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.detail || `Failed to fetch Elmer simulation results (${res.status})`);
+  }
+  return res.json();
+}
+
+export function getThermalSimulationDownloadUrl(
+  simulationId: string,
+  artifact: 'vtu' | 'scalars' | 'sif' | 'log' | 'json' = 'vtu'
+): string {
+  return `${API_BASE}/thermal-simulation/${encodeURIComponent(simulationId)}/download?artifact=${artifact}`;
 }
 
 export async function fetchRecommendationApi(design: ShelterDesign): Promise<ComparisonResponse> {
-  try {
-    const res = await fetch(`${API_BASE}/recommend`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(design)
-    });
-    if (res.ok) return await res.json();
-  } catch (e) {
-    console.warn("Backend API unavailable, generating client recommendation", e);
+  const res = await fetch(`${API_BASE}/recommend`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(design)
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const detail = errBody?.detail;
+    const msg = typeof detail === 'object' ? (detail.message || JSON.stringify(detail)) : (detail || 'Elmer recommendation failed.');
+    throw new Error(msg);
   }
-  return generateClientRecommendation(design);
+  return res.json();
 }
 
 export async function fetchTemperatureGraphApi(hourlyData: any[]): Promise<string> {
@@ -525,289 +579,8 @@ export async function fetchShelterFloorplansApi(shelterId: string): Promise<any[
 }
 
 
-// Client-side transient physics engine fallback for offline / instant client experience
-function runClientTransientSimulation(design: ShelterDesign, initialTemp?: number): SimulationResult {
-  const climate = DEFAULT_CLIMATES.find(c => c.id === design.location_id) || DEFAULT_CLIMATES[0];
-  const wallMat = DEFAULT_MATERIALS.wall_materials.find(m => m.id === design.wall_material_id) || DEFAULT_MATERIALS.wall_materials[0];
-  const roofMat = DEFAULT_MATERIALS.roof_materials.find(m => m.id === design.roof_material_id) || DEFAULT_MATERIALS.roof_materials[0];
-  const insulMat = DEFAULT_MATERIALS.insulation_materials.find(m => m.id === design.insulation_id) || DEFAULT_MATERIALS.insulation_materials[0];
-  const glazing = DEFAULT_MATERIALS.glazing_types.find(g => g.id === design.glazing_id) || DEFAULT_MATERIALS.glazing_types[0];
-
-  const L = design.length_m;
-  const W = design.width_m;
-  const H = design.height_m;
-  const volume = L * W * H;
-  const areaRoof = L * W;
-  const areaFloor = L * W;
-  const areaWin = design.window_count * design.window_width_m * design.window_height_m;
-  const areaGrossWalls = 2.0 * (L + W) * H;
-  const areaNetWalls = Math.max(1.0, areaGrossWalls - areaWin);
-
-  const hIn = design.advanced_settings?.internal_convection_coeff || 8.0;
-  const hOut = design.advanced_settings?.external_convection_coeff || 22.0;
-  const rInsul = (insulMat.thickness_m && insulMat.conductivity_w_mk) ? (insulMat.thickness_m / insulMat.conductivity_w_mk) : 0.0;
-
-  const rWall = (wallMat.thickness_m || 0.23) / (wallMat.conductivity_w_mk || 0.8);
-  const uWall = 1.0 / ((1.0 / hIn) + rWall + rInsul + (1.0 / hOut));
-
-  const rRoof = (roofMat.thickness_m || 0.15) / (roofMat.conductivity_w_mk || 1.4);
-  const uRoof = 1.0 / ((1.0 / hIn) + rRoof + rInsul + (1.0 / hOut));
-
-  const uWin = glazing.u_value || 5.7;
-  const shgc = glazing.shgc || 0.82;
-  const uFloor = 0.8 * (design.advanced_settings?.ground_coupling_factor || 0.7);
-
-  const cAir = 1.204 * 1005.0 * volume;
-  const effFrac = 0.35;
-  const mWall = areaNetWalls * (wallMat.thickness_m || 0.23) * effFrac * (wallMat.density_kg_m3 || 1800);
-  const cWall = mWall * (wallMat.specific_heat_j_kgk || 900);
-  const mRoof = areaRoof * (roofMat.thickness_m || 0.15) * effFrac * (roofMat.density_kg_m3 || 2400);
-  const cRoof = mRoof * (roofMat.specific_heat_j_kgk || 900);
-  const cTotal = cAir + cWall + cRoof;
-
-  const hourlyTOut = climate.hourly_outdoor_temp;
-  const hourlySolar = climate.hourly_solar_irradiance;
-  const tGround = climate.ground_temp;
-  const ach = design.advanced_settings?.infiltration_rate_ach || 1.0;
-  const mDotInfil = (ach * volume * 1.204) / 3600.0;
-  const cpAir = 1005.0;
-
-  const orientRad = (design.orientation_deg * Math.PI) / 180.0;
-  const alphaRoof = roofMat.solar_absorptance || 0.7;
-  const alphaWall = wallMat.solar_absorptance || 0.65;
-  const qInternal = design.advanced_settings?.internal_heat_gain_w || 150.0;
-
-  let tIndoor = initialTemp !== undefined ? initialTemp : (hourlyTOut.reduce((a, b) => a + b, 0) / 24 + 4.0);
-
-  // Warmup cycles
-  const subSteps = 10;
-  const dtSub = 3600.0 / subSteps;
-  for (let cycle = 0; cycle < 3; cycle++) {
-    for (let h = 0; h < 24; h++) {
-      const tOut = hourlyTOut[h];
-      const iGlo = hourlySolar[h];
-      const tSolRoof = iGlo > 0 ? (tOut + (alphaRoof * iGlo / hOut) - 2.5) : (tOut - 3.5);
-      const solarWallFactor = 0.55 + 0.35 * Math.cos(orientRad - Math.PI);
-      const iWall = iGlo * Math.max(0.0, solarWallFactor);
-      const tSolWall = iWall > 0 ? (tOut + (alphaWall * iWall / hOut) - 1.5) : (tOut - 1.5);
-      const qSolWin = areaWin * shgc * iGlo * Math.max(0.1, Math.cos(orientRad - Math.PI) * 0.7);
-
-      for (let s = 0; s < subSteps; s++) {
-        const qRoof = areaRoof * uRoof * (tSolRoof - tIndoor);
-        const qWall = areaNetWalls * uWall * (tSolWall - tIndoor);
-        const qWin = areaWin * uWin * (tOut - tIndoor);
-        const qFloor = areaFloor * uFloor * (tGround - tIndoor);
-        const qInfil = mDotInfil * cpAir * (tOut - tIndoor);
-
-        const qNet = qRoof + qWall + qWin + qFloor + qInfil + qSolWin + qInternal;
-        tIndoor += (qNet * dtSub) / cTotal;
-      }
-    }
-  }
-
-  // Final 24h cycle
-  const hourlyData = [];
-  let lossRoof = 0, lossWalls = 0, lossWin = 0, lossInfil = 0, lossFloor = 0, totalSolarJ = 0;
-
-  for (let h = 0; h < 24; h++) {
-    const tOut = hourlyTOut[h];
-    const iGlo = hourlySolar[h];
-    const tSolRoof = iGlo > 0 ? (tOut + (alphaRoof * iGlo / hOut) - 2.5) : (tOut - 3.5);
-    const solarWallFactor = 0.55 + 0.35 * Math.cos(orientRad - Math.PI);
-    const iWall = iGlo * Math.max(0.0, solarWallFactor);
-    const tSolWall = iWall > 0 ? (tOut + (alphaWall * iWall / hOut) - 1.5) : (tOut - 1.5);
-    const qSolWin = areaWin * shgc * iGlo * Math.max(0.1, Math.cos(orientRad - Math.PI) * 0.7);
-    totalSolarJ += qSolWin * 3600.0;
-
-    let hourlyMaxLoss = 0;
-
-    for (let s = 0; s < subSteps; s++) {
-      const qRoof = areaRoof * uRoof * (tSolRoof - tIndoor);
-      const qWall = areaNetWalls * uWall * (tSolWall - tIndoor);
-      const qWin = areaWin * uWin * (tOut - tIndoor);
-      const qFloor = areaFloor * uFloor * (tGround - tIndoor);
-      const qInfil = mDotInfil * cpAir * (tOut - tIndoor);
-
-      if (qRoof < 0) lossRoof += Math.abs(qRoof) * dtSub;
-      if (qWall < 0) lossWalls += Math.abs(qWall) * dtSub;
-      if (qWin < 0) lossWin += Math.abs(qWin) * dtSub;
-      if (qInfil < 0) lossInfil += Math.abs(qInfil) * dtSub;
-      if (qFloor < 0) lossFloor += Math.abs(qFloor) * dtSub;
-
-      const currentInstantLoss = (qRoof < 0 ? Math.abs(qRoof) : 0) + (qWall < 0 ? Math.abs(qWall) : 0) + (qWin < 0 ? Math.abs(qWin) : 0) + (qInfil < 0 ? Math.abs(qInfil) : 0);
-      if (currentInstantLoss > hourlyMaxLoss) hourlyMaxLoss = currentInstantLoss;
-
-      const qNet = qRoof + qWall + qWin + qFloor + qInfil + qSolWin + qInternal;
-      tIndoor += (qNet * dtSub) / cTotal;
-    }
-
-    hourlyData.push({
-      hour: h,
-      time_label: `${String(h).padStart(2, '0')}:00`,
-      outdoor_temp: Number(tOut.toFixed(1)),
-      indoor_temp: Number(tIndoor.toFixed(1)),
-      solar_irradiance: Math.round(iGlo),
-      solar_gain_w: Number(qSolWin.toFixed(1)),
-      heat_loss_w: Number(hourlyMaxLoss.toFixed(1)),
-      is_sunset: h === 18,
-      is_2am: h === 2,
-      is_sunrise: h === 6
-    });
-  }
-
-  const inTemps = hourlyData.map(d => d.indoor_temp);
-  const meanIndoor = inTemps.reduce((a, b) => a + b, 0) / 24;
-  const minIndoor = Math.min(...inTemps);
-  const maxIndoor = Math.max(...inTemps);
-  const temp2am = hourlyData[2].indoor_temp;
-  const out2am = hourlyData[2].outdoor_temp;
-
-  const deltaIn = maxIndoor - minIndoor;
-  const deltaOut = Math.max(...hourlyTOut) - Math.min(...hourlyTOut);
-  const dampingRatio = Math.max(0.0, Math.min(0.95, 1.0 - (deltaIn / Math.max(0.1, deltaOut))));
-
-  const totalLossJ = Math.max(1.0, lossRoof + lossWalls + lossWin + lossInfil + lossFloor);
-  const roofPct = (lossRoof / totalLossJ) * 100.0;
-  const wallsPct = (lossWalls / totalLossJ) * 100.0;
-  const winPct = (lossWin / totalLossJ) * 100.0;
-  const infilPct = (lossInfil / totalLossJ) * 100.0;
-  const groundPct = (lossFloor / totalLossJ) * 100.0;
-
-  const totalLossKwh = totalLossJ / 3.6e6;
-  const peakLossKw = Math.max(...hourlyData.map(d => d.heat_loss_w)) / 1000.0;
-  const totalSolarKwh = totalSolarJ / 3.6e6;
-
-  const suggestions: string[] = [];
-  if (roofPct >= 30.0) suggestions.push(`Roof accounts for ${roofPct.toFixed(1)}% of total heat loss: Add 50-100mm strawboard or EPS insulation.`);
-  if (winPct >= 20.0 && glazing.id === 'single_clear') suggestions.push('Windows account for high conductive loss: Upgrade to double-glazed units.');
-  if (wallsPct >= 30.0 && !wallMat.is_local_earth) suggestions.push('Switch to high thermal mass local Adobe or Rammed Earth walls (300mm+).');
-  if (infilPct >= 18.0) suggestions.push('Infiltration is significant: Install airtight window gaskets and an entry airlock.');
-  if (suggestions.length === 0) suggestions.push('The shelter envelope is well-balanced for this microclimate.');
-
-  const dominant = roofPct >= wallsPct && roofPct >= winPct ? `Roof (${roofPct.toFixed(1)}%)` : `Walls (${wallsPct.toFixed(1)}%)`;
-
-  let verdict = "Thermally Comfortable — Indoor temperature remains well-buffered within the comfort envelope.";
-  if (minIndoor < 10.0) verdict = "Severe Cold Discomfort — Urgent thermal insulation required to maintain habitable conditions.";
-  else if (minIndoor < 16.0) verdict = "Moderately Cool — Good thermal mass buffering, but night heat retention needs enhancement.";
-  else if (maxIndoor > 32.0) verdict = "Overheating Risk — Consider shading and high-mass passive night ventilation.";
-
-  return {
-    design_id: design.id,
-    design_name: design.name,
-    engine_used: "Reduced-Order Transient Model",
-    is_reduced_order: true,
-    transparency_disclaimer: "Simulation results depend on input climate data, material properties, and boundary-condition assumptions.",
-    mean_indoor_temp: Number(meanIndoor.toFixed(1)),
-    min_indoor_temp: Number(minIndoor.toFixed(1)),
-    max_indoor_temp: Number(maxIndoor.toFixed(1)),
-    temp_at_2am: Number(temp2am.toFixed(1)),
-    outdoor_temp_at_2am: Number(out2am.toFixed(1)),
-    total_heat_loss_kwh: Number(totalLossKwh.toFixed(2)),
-    peak_heat_loss_kw: Number(peakLossKw.toFixed(2)),
-    total_solar_gain_kwh: Number(totalSolarKwh.toFixed(2)),
-    thermal_damping_ratio: Number(dampingRatio.toFixed(2)),
-    thermal_lag_hours: 6.0,
-    comfort_verdict: verdict,
-    hourly_data: hourlyData,
-    heat_loss_breakdown: {
-      roof_percent: Number(roofPct.toFixed(1)),
-      roof_watts: Number((lossRoof / 86400).toFixed(1)),
-      walls_percent: Number(wallsPct.toFixed(1)),
-      walls_watts: Number((lossWalls / 86400).toFixed(1)),
-      windows_percent: Number(winPct.toFixed(1)),
-      windows_watts: Number((lossWin / 86400).toFixed(1)),
-      ventilation_percent: Number(infilPct.toFixed(1)),
-      ventilation_watts: Number((lossInfil / 86400).toFixed(1)),
-      ground_percent: Number(groundPct.toFixed(1)),
-      ground_watts: Number((lossFloor / 86400).toFixed(1)),
-      dominant_path: dominant
-    },
-    design_suggestions: suggestions
-  };
-}
-
-function generateClientRecommendation(currentDesign: ShelterDesign): ComparisonResponse {
-  const currentResult = runClientTransientSimulation(currentDesign);
-  const isCold = ["ladakh", "dras", "shillong"].includes(currentDesign.location_id);
-
-  const rec: ShelterDesign = JSON.parse(JSON.stringify(currentDesign));
-  rec.id = `${currentDesign.id}_optimized`;
-  rec.name = `AASHRAY Climate-Optimized Design (${currentDesign.shelter_type})`;
-
-  const reasons: string[] = [];
-
-  if (isCold) {
-    rec.wall_material_id = "adobe_mud";
-    reasons.push("Replaced standard masonry with 300mm Sun-Dried Adobe Mud bricks to boost thermal mass and nighttime heat retention.");
-    rec.roof_material_id = "mud_straw_timber";
-    reasons.push("Upgraded roof to traditional multi-layer Mud-Plastered Timber deck with high thermal resistance.");
-    rec.insulation_id = currentDesign.location_id === "dras" ? "xps_100" : "straw_woodwool";
-    reasons.push("Added natural compressed strawboard / bio-insulation layer to eliminate roof thermal bridges.");
-    rec.glazing_id = "double_clear";
-    reasons.push("Upgraded windows to double-glazed air cavity units to reduce nighttime conductive window heat loss.");
-    rec.orientation_deg = 180.0;
-    reasons.push("Oriented main openings due South (180°) for passive solar heat capture throughout the day.");
-    rec.advanced_settings.infiltration_rate_ach = 0.6;
-  } else {
-    rec.wall_material_id = "rammed_earth";
-    reasons.push("Used Stabilized Rammed Earth (350mm) to delay external peak heat wave arrival by 10-12 hours.");
-    rec.roof_material_id = "mud_straw_timber";
-    rec.insulation_id = "straw_woodwool";
-    rec.glazing_id = "double_low_e";
-    reasons.push("Added wood-wool roof insulation and Low-E glazing to deflect excessive midday solar radiation.");
-  }
-
-  const recResult = runClientTransientSimulation(rec);
-  const tempDiff = Number((recResult.temp_at_2am - currentResult.temp_at_2am).toFixed(1));
-  const heatLossDiff = Number((recResult.total_heat_loss_kwh - currentResult.total_heat_loss_kwh).toFixed(2));
-  const solarGainDiff = Number((recResult.total_solar_gain_kwh - currentResult.total_solar_gain_kwh).toFixed(2));
-
-  return {
-    current_design: currentDesign,
-    recommended_design: rec,
-    current_result: currentResult,
-    recommended_result: recResult,
-    metrics: [
-      {
-        metric: "Night-time Temp (2 AM)",
-        unit: "°C",
-        current_value: currentResult.temp_at_2am,
-        recommended_value: recResult.temp_at_2am,
-        difference: tempDiff,
-        is_better: isCold ? tempDiff > 0 : tempDiff < 0,
-        explanation: "Calculated minimum temperature inside shelter during the coldest night hour."
-      },
-      {
-        metric: "Total 24h Heat Loss",
-        unit: "kWh",
-        current_value: currentResult.total_heat_loss_kwh,
-        recommended_value: recResult.total_heat_loss_kwh,
-        difference: heatLossDiff,
-        is_better: heatLossDiff < 0,
-        explanation: "Integrated 24-hour thermal energy escaping through envelope."
-      },
-      {
-        metric: "Passive Solar Heat Gain",
-        unit: "kWh",
-        current_value: currentResult.total_solar_gain_kwh,
-        recommended_value: recResult.total_solar_gain_kwh,
-        difference: solarGainDiff,
-        is_better: isCold ? solarGainDiff > 0 : solarGainDiff < 0,
-        explanation: "Useful solar radiation captured through orientation-aligned glazed openings."
-      },
-      {
-        metric: "Thermal Damping Ratio",
-        unit: "%",
-        current_value: Math.round(currentResult.thermal_damping_ratio * 100),
-        recommended_value: Math.round(recResult.thermal_damping_ratio * 100),
-        difference: Math.round((recResult.thermal_damping_ratio - currentResult.thermal_damping_ratio) * 100),
-        is_better: recResult.thermal_damping_ratio >= currentResult.thermal_damping_ratio,
-        explanation: "Capacity of local earth thermal mass to flatten indoor temperature swings."
-      }
-    ],
-    architectural_reasoning: reasons
-  };
-}
+// Obsolete client-side simulation & recommendation fallbacks removed.
+// All thermal simulations are executed exclusively by Elmer FEM (ElmerSolver) on the backend.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AUTH & ARCHITECT WORKSPACE API CALLS
@@ -979,6 +752,139 @@ export async function fetchUserDashboardApi(): Promise<UserDashboardData> {
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || 'Failed to fetch dashboard data');
+  }
+  return res.json();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VERIFIED MATERIAL DATABASE & REAL WEATHER / EPW API CALLS
+// ─────────────────────────────────────────────────────────────────────────────
+
+export async function createCustomMaterialApi(payload: {
+  name: string;
+  material_type: 'wall' | 'roof' | 'insulation' | 'glazing';
+  material_family: string;
+  grade_variant: string;
+  moisture_level?: string;
+  manufacturing_process?: string;
+  is_local_earth?: boolean;
+  description?: string;
+  thickness_m?: number | null;
+  conductivity_w_mk?: number | null;
+  density_kg_m3?: number | null;
+  specific_heat_j_kgk?: number | null;
+  thermal_resistance_m2k_w?: number | null;
+  solar_absorptance?: number | null;
+  thermal_absorptance?: number | null;
+  u_value?: number | null;
+  shgc?: number | null;
+  source_name?: string;
+  reference?: string;
+  test_conditions?: string;
+}): Promise<MaterialItem> {
+  const res = await fetch(`${API_BASE}/materials/custom`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to create custom material');
+  }
+  return res.json();
+}
+
+export async function verifyMaterialPropertyApi(
+  materialId: string,
+  payload: {
+    property_name: string;
+    value: any;
+    unit?: string;
+    source_name: string;
+    reference: string;
+    test_conditions: string;
+    notes?: string;
+  }
+): Promise<MaterialItem> {
+  const res = await fetch(`${API_BASE}/materials/${materialId}/verify-property`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to verify material property');
+  }
+  return res.json();
+}
+
+export async function uploadMaterialDatasheetApi(
+  materialId: string,
+  file: File
+): Promise<MaterialItem & { extracted_preview?: string }> {
+  const formData = new FormData();
+  formData.append('file', file);
+  const token = getAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const res = await fetch(`${API_BASE}/materials/${materialId}/datasheet`, {
+    method: 'POST',
+    headers,
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to upload technical datasheet');
+  }
+  return res.json();
+}
+
+export async function fetchRealWeatherApi(payload: {
+  location_id?: string;
+  location_name: string;
+  region?: string;
+  latitude: number;
+  longitude: number;
+  altitude_m?: number;
+  mode: 'live' | 'historical';
+  date?: string;
+  save_to_db?: boolean;
+}): Promise<Climate> {
+  const res = await fetch(`${API_BASE}/weather/fetch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ save_to_db: true, ...payload }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    const detail = err?.detail;
+    const msg = typeof detail === 'object' ? detail.message : (detail || 'Weather data unavailable for this location.');
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+export async function uploadEpwWeatherApi(
+  file: File,
+  selectionMode: 'peak_winter' | 'peak_summer' | 'specific_date' | 'monthly_mean' = 'peak_winter',
+  month?: number,
+  day?: number
+): Promise<Climate> {
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('selection_mode', selectionMode);
+  if (month !== undefined) formData.append('month', String(month));
+  if (day !== undefined) formData.append('day', String(day));
+  formData.append('save_to_db', 'true');
+
+  const res = await fetch(`${API_BASE}/weather/upload-epw`, {
+    method: 'POST',
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to parse EnergyPlus EPW file');
   }
   return res.json();
 }

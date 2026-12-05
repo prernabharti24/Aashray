@@ -53,7 +53,7 @@ function getSnowflakeCanvasTexture(): THREE.CanvasTexture {
 
 export const ShelterViewer3D: React.FC = () => {
   const mountRef = useRef<HTMLDivElement>(null);
-  const { currentDesign, climates, materials } = useShelter();
+  const { currentDesign, climates, materials, thermalResult, setActivePage } = useShelter();
 
   // Active Environmental Mode
   const [mode, setMode] = useState<EnvironmentalMode>('summer');
@@ -82,6 +82,7 @@ export const ShelterViewer3D: React.FC = () => {
   // Live weather state for selected location
   const [liveWeather, setLiveWeather] = useState<LiveWeatherData | null>(null);
   const [isWeatherLoading, setIsWeatherLoading] = useState<boolean>(false);
+  const [showElmerContours, setShowElmerContours] = useState<boolean>(false);
 
   // Active microclimate
   const activeClimate = useMemo(() => {
@@ -396,8 +397,46 @@ export const ShelterViewer3D: React.FC = () => {
     shelterGroup.rotation.y = -orientRad;
     scene.add(shelterGroup);
 
-    // 9. SOLAR EXPOSURE HEAT MAP (Summer Mode)
-    if (showHeatMap && mode === 'summer' && envState.is_daylight) {
+    // 9. REAL ELMER FEM THERMAL CONTOUR OVERLAY (Verified solver surface temperatures only)
+    if (showElmerContours && thermalResult && thermalResult.surface_temperatures_3d) {
+      const tempsMap = thermalResult.surface_temperatures_3d;
+      const minC = thermalResult.nodal_temperature_range_c?.min_c ?? Math.min(...Object.values(tempsMap), thermalResult.min_indoor_temp_c);
+      const maxC = thermalResult.nodal_temperature_range_c?.max_c ?? Math.max(...Object.values(tempsMap), thermalResult.max_indoor_temp_c);
+      const span = Math.max(0.5, maxC - minC);
+      const stops = [
+        new THREE.Color(0x1d4ed8),
+        new THREE.Color(0x06b6d4),
+        new THREE.Color(0x22c55e),
+        new THREE.Color(0xf59e0b),
+        new THREE.Color(0xdc2626),
+      ];
+      const tempToColor = (val: number) => {
+        const t = Math.max(0, Math.min(1, (val - minC) / span));
+        const scaled = t * (stops.length - 1);
+        const idx = Math.min(stops.length - 2, Math.floor(scaled));
+        return stops[idx].clone().lerp(stops[idx + 1], scaled - idx);
+      };
+      shelterResult.surfaces.forEach(surf => {
+        const sid = surf.id || '';
+        let surfTemp: number | undefined;
+        if (sid.includes('front')) surfTemp = tempsMap.south_wall;
+        else if (sid.includes('back')) surfTemp = tempsMap.north_wall;
+        else if (sid.includes('left')) surfTemp = tempsMap.west_wall;
+        else if (sid.includes('right')) surfTemp = tempsMap.east_wall;
+        else if (sid.includes('roof')) surfTemp = tempsMap.roof;
+        else if (sid.includes('floor')) surfTemp = tempsMap.floor;
+        if (surfTemp !== undefined) {
+          const mat = surf.mesh.material as THREE.MeshStandardMaterial;
+          if (mat && mat.color) {
+            mat.color.copy(tempToColor(surfTemp));
+            mat.emissive.copy(tempToColor(surfTemp)).multiplyScalar(0.18);
+          }
+        }
+      });
+    }
+
+    // Legacy mock solar heat-map disabled: real Elmer FEM contours above are authoritative
+    if (false && showHeatMap && mode === 'summer' && envState.is_daylight) {
       const sunDirNormalized = new THREE.Vector3(
         envState.sun_position_3d.x,
         envState.sun_position_3d.y,
@@ -706,6 +745,8 @@ export const ShelterViewer3D: React.FC = () => {
     showCutawayView,
     showDrainage,
     showOpeningAirflow,
+    showElmerContours,
+    thermalResult,
     envState
   ]);
 
@@ -724,6 +765,7 @@ export const ShelterViewer3D: React.FC = () => {
     setShowCutawayView(false);
     setShowDrainage(true);
     setShowOpeningAirflow(true);
+    setShowElmerContours(false);
   };
 
   const isSimulatedScenario = scenario !== 'actual';
@@ -906,23 +948,75 @@ export const ShelterViewer3D: React.FC = () => {
           </select>
         </div>
 
+        {/* Real Elmer FEM Thermal Scale Legend Overlay */}
+        {showElmerContours && (
+          <div className="absolute top-14 right-3 z-10 w-64 bg-white/95 backdrop-blur-sm border border-[#D5D3C5] rounded-2xl p-3 shadow-sm text-[11px]">
+            {thermalResult ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between font-bold text-forest">
+                  <span>Elmer FEM Thermal Contours</span>
+                  <span className="text-[10px] font-mono text-gray-500">
+                    {thermalResult.simulation_type === 'steady_state' ? 'Steady' : 'Transient'}
+                  </span>
+                </div>
+                <div
+                  className="h-2.5 w-full rounded-full"
+                  style={{
+                    background: 'linear-gradient(90deg, #1d4ed8 0%, #06b6d4 25%, #22c55e 50%, #f59e0b 75%, #dc2626 100%)',
+                  }}
+                />
+                <div className="flex justify-between font-mono text-[10px] text-gray-700 font-semibold">
+                  <span>
+                    {(thermalResult.nodal_temperature_range_c?.min_c ?? thermalResult.min_indoor_temp_c).toFixed(1)}°C
+                  </span>
+                  <span>
+                    Mean: {thermalResult.mean_indoor_temp_c.toFixed(1)}°C
+                  </span>
+                  <span>
+                    {(thermalResult.nodal_temperature_range_c?.max_c ?? thermalResult.max_indoor_temp_c).toFixed(1)}°C
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1 pt-1 border-t border-[#F0EFE6] text-[10px] text-gray-600">
+                  <span>North: {thermalResult.surface_temperatures_3d.north_wall?.toFixed(1) ?? '—'}°C</span>
+                  <span>South: {thermalResult.surface_temperatures_3d.south_wall?.toFixed(1) ?? '—'}°C</span>
+                  <span>Roof: {thermalResult.surface_temperatures_3d.roof?.toFixed(1) ?? '—'}°C</span>
+                  <span>Indoor: {thermalResult.surface_temperatures_3d.indoor_air?.toFixed(1) ?? thermalResult.mean_indoor_temp_c.toFixed(1)}°C</span>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2 text-amber-950">
+                <div className="font-bold">No Calculated Elmer Results</div>
+                <p className="text-[10px] text-gray-700">
+                  Run Elmer FEM Simulation to inspect calculated thermal contours on this shelter.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActivePage('simulation')}
+                  className="w-full py-1.5 rounded-lg bg-forest text-white font-bold text-[10px] cursor-pointer"
+                >
+                  Open Elmer Simulation Runner
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Mode Specific Feature Toggles Overlay (Bottom Left Inside Canvas) */}
         <div className="absolute bottom-3 left-3 z-10 flex flex-wrap gap-1.5 pointer-events-auto text-[11px] font-semibold">
-          
+          <button
+            onClick={() => setShowElmerContours(!showElmerContours)}
+            className={`px-2.5 py-1 rounded-lg border shadow-xs flex items-center space-x-1.5 transition-all cursor-pointer ${
+              showElmerContours
+                ? 'bg-forest border-forest text-white font-bold'
+                : 'bg-white/90 border-[#D5D3C5] text-forest hover:bg-white'
+            }`}
+          >
+            <Flame className="w-3 h-3 text-amber-400" />
+            <span>{showElmerContours ? 'Hide Elmer Contours' : 'Elmer FEM Contours'}</span>
+          </button>
+
           {mode === 'summer' && (
             <>
-              <button
-                onClick={() => setShowHeatMap(!showHeatMap)}
-                className={`px-2.5 py-1 rounded-lg border shadow-xs flex items-center space-x-1.5 transition-all ${
-                  showHeatMap
-                    ? 'bg-rose-600 border-rose-700 text-white font-bold'
-                    : 'bg-white/90 border-[#D5D3C5] text-gray-700 hover:bg-white'
-                }`}
-              >
-                <Flame className="w-3 h-3 text-amber-300" />
-                <span>{showHeatMap ? 'Hide Heat Map' : 'Solar Heat Map'}</span>
-              </button>
-
               <button
                 onClick={() => setShowSunRays(!showSunRays)}
                 className={`px-2.5 py-1 rounded-lg border shadow-xs transition-all ${

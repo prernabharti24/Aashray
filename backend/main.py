@@ -2,7 +2,9 @@ import os
 # Ensure SQLAlchemy pure Python mode to avoid Windows DLL control blocking
 os.environ.setdefault("DISABLE_SQLALCHEMY_CEXT", "1")
 
-from fastapi import FastAPI, HTTPException, Response, Depends, status, File, UploadFile, Form, Security
+from fastapi import FastAPI, HTTPException, Response, Depends, status, File, UploadFile, Form, Security, BackgroundTasks
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Dict, Any, List, Optional
@@ -15,8 +17,6 @@ from .db_models import ShelterModel
 from .auth_utils import generate_session_token, verify_session_token
 from .models import (
     ShelterDesign,
-    SimulationRequest,
-    SimulationResult,
     ComparisonResponse,
     DesignReport,
     TemperatureGraphRequest,
@@ -31,9 +31,33 @@ from .models import (
     ProjectRenameRequest,
     ProjectStatusRequest,
     ProjectSummaryResponse,
-    ArchitectProfileResponse
+    ArchitectProfileResponse,
+    CustomMaterialCreateRequest,
+    MaterialPropertyVerifyRequest,
+    WeatherFetchRequest,
 )
-from .physics.simulation_manager import SimulationManager
+from .thermal_simulation.elmer_config import detect_elmer_installation, ElmerConfigurationError
+from .thermal_simulation.elmer_service import ElmerExecutionError
+from .thermal_simulation.material_properties import MaterialDataUnavailableError
+from .thermal_simulation.simulation_models import (
+    ThermalSimulationRunRequest,
+    ThermalSimulationResult,
+    ThermalSimulationStatusResponse,
+)
+from .thermal_simulation.simulation_service import ThermalSimulationService, SIMULATIONS_ROOT
+from .thermal_simulation.validation import run_multilayer_analytical_validation
+from .material_service import (
+    build_custom_property_records,
+    save_material_datasheet,
+    _compute_overall_verification_status,
+)
+from .weather_service import (
+    WeatherUnavailableError,
+    parse_epw_content,
+    fetch_real_weather,
+    validate_climate_for_simulation,
+    VALID_WEATHER_DATA_TYPES,
+)
 from .chart_service import generate_temperature_chart
 from .floorplan_service import analyze_floorplan_image
 
@@ -90,25 +114,33 @@ def get_optional_current_user(
         return None
     return crud.get_user_by_id(db, data["uid"])
 
-manager = SimulationManager()
+thermal_service = ThermalSimulationService()
 
 @app.on_event("startup")
 def startup_event():
     """
-    Initializes MySQL database tables and verifies connectivity at application startup.
+    Initializes MySQL database tables, verifies connectivity, and ensures
+    verified material & meteorological reference datasets are populated.
     """
     try:
         init_db()
         from .seed_data import seed_database
-        # If climates table is empty, seed initial data from backup
         from .database import SessionLocal
         with SessionLocal() as db:
             climates = crud.get_climates(db)
-            if not climates:
-                print("MySQL tables empty, running seed...")
+            mats = crud.get_materials_dict(db)
+            total_mats = sum(len(v) for v in mats.values())
+            needs_upgrade = (
+                not climates
+                or total_mats < 20
+                or any(c.get("hourly_relative_humidity") is None for c in climates if c.get("id") in ("ladakh", "dras", "jaisalmer", "delhi", "shillong"))
+                or any(m.get("property_records") is None for m in mats.get("wall_materials", [])[:3])
+            )
+            if needs_upgrade:
+                print("Synchronizing verified engineering material & meteorological reference database...")
                 seed_database()
             else:
-                print(f"MySQL connected. {len(climates)} climates available in aashray_db.")
+                print(f"MySQL connected. {len(climates)} climates & {total_mats} verified materials in aashray_db.")
     except Exception as e:
         print(f"Database startup warning: {e}")
 
@@ -210,6 +242,111 @@ def delete_climate(climate_id: str, db: Session = Depends(get_db)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error deleting climate: {str(e)}")
 
+
+# ==========================================
+# REAL WEATHER & ENERGYPLUS EPW ENDPOINTS
+# ==========================================
+
+@app.post("/api/weather/fetch")
+def fetch_weather_endpoint(req: WeatherFetchRequest, db: Session = Depends(get_db)):
+    """
+    Retrieves real meteorological observations (historical ERA5 or live forecast)
+    for the exact shelter coordinates. Never returns random data or substitutes
+    another location's weather.
+    """
+    try:
+        climate_data = fetch_real_weather(
+            latitude=req.latitude,
+            longitude=req.longitude,
+            location_name=req.location_name,
+            region=req.region or "",
+            altitude_m=req.altitude_m,
+            mode=req.mode,
+            date=req.date,
+            location_id=req.location_id,
+        )
+        if req.save_to_db:
+            crud.create_climate(db, climate_data)
+        return climate_data
+    except WeatherUnavailableError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error_code": "WEATHER_UNAVAILABLE",
+                "message": str(e),
+                "requires_epw_upload": True,
+            },
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Weather retrieval error: {str(e)}")
+
+
+@app.post("/api/weather/upload-epw")
+async def upload_epw_weather(
+    file: UploadFile = File(...),
+    selection_mode: str = Form("peak_winter"),
+    month: Optional[int] = Form(None),
+    day: Optional[int] = Form(None),
+    save_to_db: bool = Form(True),
+    db: Session = Depends(get_db),
+):
+    """
+    Parses an EnergyPlus Weather (.epw) file uploaded by the user, extracts real
+    hourly environmental parameters (Dry Bulb Temp, RH, GHI/DNI/DHI, Wind Speed,
+    Wind Direction), and persists it as a verified meteorological dataset.
+    """
+    fname = file.filename or "weather.epw"
+    if not fname.lower().endswith(".epw"):
+        raise HTTPException(status_code=400, detail="Please upload a valid EnergyPlus .epw weather file.")
+
+    try:
+        raw_bytes = await file.read()
+        epw_text = raw_bytes.decode("utf-8", errors="replace")
+        climate_data = parse_epw_content(
+            epw_text,
+            filename=fname,
+            month=month,
+            day=day,
+            selection_mode=selection_mode,
+        )
+        if save_to_db:
+            crud.create_climate(db, climate_data)
+        return climate_data
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"EPW parsing error: {str(e)}")
+
+
+@app.post("/api/weather/import-verified")
+def import_verified_weather(climate_data: Dict[str, Any], db: Session = Depends(get_db)):
+    """
+    Imports verified hourly meteorological observations supplied by the user/architect
+    when external APIs and EPW files are unavailable.
+    """
+    data_type = climate_data.get("data_type")
+    if data_type not in VALID_WEATHER_DATA_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"data_type must be one of {sorted(VALID_WEATHER_DATA_TYPES)}.",
+        )
+    if not climate_data.get("source_name") or not climate_data.get("source_reference"):
+        raise HTTPException(
+            status_code=400,
+            detail="source_name and source_reference are required for verified weather data.",
+        )
+    climate_data["verification_status"] = "verified"
+    try:
+        validate_climate_for_simulation(climate_data, climate_data.get("id", "custom_weather"))
+        crud.create_climate(db, climate_data)
+        return climate_data
+    except WeatherUnavailableError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error importing verified weather: {str(e)}")
+
 # ==========================================
 # MATERIALS (CRUD in MySQL)
 # ==========================================
@@ -221,6 +358,205 @@ def get_materials(db: Session = Depends(get_db)):
         return crud.get_materials_dict(db)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error fetching materials: {str(e)}")
+
+
+@app.get("/api/materials/families")
+def get_material_families(db: Session = Depends(get_db)):
+    """Returns supported material families and variant counts."""
+    try:
+        grouped = crud.get_materials_dict(db)
+        families: Dict[str, Dict[str, Any]] = {}
+        for group_key, items in grouped.items():
+            for item in items:
+                fam = item.get("material_family") or "Other"
+                if fam == "None":
+                    continue
+                entry = families.setdefault(fam, {"family": fam, "count": 0, "roles": set(), "verified_count": 0})
+                entry["count"] += 1
+                entry["roles"].add(group_key)
+                if item.get("verification_status") in ("verified", "partial"):
+                    entry["verified_count"] += 1
+        return [
+            {
+                "family": v["family"],
+                "count": v["count"],
+                "roles": sorted(list(v["roles"])),
+                "verified_count": v["verified_count"],
+            }
+            for v in sorted(families.values(), key=lambda x: x["family"])
+        ]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error listing families: {str(e)}")
+
+
+@app.post("/api/materials/custom", status_code=status.HTTP_201_CREATED)
+def create_custom_material(
+    req: CustomMaterialCreateRequest,
+    db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
+):
+    """
+    Creates a custom material grade/variant in MySQL with per-property provenance.
+    Any missing property is explicitly stored as verification_status='unavailable'
+    until the architect supplies a verified value or uploads a datasheet.
+    """
+    import re as _re
+    import uuid as _uuid
+
+    payload = req.model_dump()
+    slug = _re.sub(r"[^a-z0-9]+", "_", req.name.lower()).strip("_")[:24] or "custom"
+    mat_id = req.id or f"custom_{slug}_{_uuid.uuid4().hex[:6]}"
+    payload["id"] = mat_id
+
+    records = build_custom_property_records(payload)
+    overall_status = _compute_overall_verification_status(records, req.material_type)
+
+    r_val = req.thermal_resistance_m2k_w
+    if r_val is None and req.thickness_m and req.conductivity_w_mk and req.conductivity_w_mk > 0:
+        r_val = round(req.thickness_m / req.conductivity_w_mk, 4)
+
+    u_val_m2k = None
+    if r_val and r_val > 0 and req.material_type in ("wall", "roof"):
+        r_films = 0.17 if req.material_type == "wall" else 0.14
+        u_val_m2k = round(1.0 / (r_val + r_films), 2)
+
+    data_to_save = {
+        **payload,
+        "category": req.material_family.lower().replace(" ", "_"),
+        "thermal_resistance_m2k_w": r_val,
+        "u_value_w_m2k": u_val_m2k,
+        "emissivity": req.thermal_absorptance,
+        "property_records": records,
+        "verification_status": overall_status,
+        "uploaded_by_user_id": user.id if user else None,
+    }
+    try:
+        mat = crud.create_material(db, data_to_save, material_type=req.material_type)
+        return crud.material_model_to_dict(mat)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error creating custom material: {str(e)}")
+
+
+@app.post("/api/materials/{material_id}/verify-property")
+def verify_material_property(
+    material_id: str,
+    req: MaterialPropertyVerifyRequest,
+    db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
+):
+    """
+    Allows an architect to supply a verified engineering value (with source name,
+    reference, and test conditions) for an unavailable or site-specific material property.
+    """
+    mat = crud.get_material_by_id(db, material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="Material not found")
+
+    if not req.source_name.strip() or not req.reference.strip():
+        raise HTTPException(status_code=400, detail="source_name and reference are required to verify a property.")
+
+    records = dict(mat.property_records or {})
+    prop_key = req.property_name.strip()
+
+    prop_to_column = {
+        "thermal_conductivity": ("conductivity_w_mk", "W/mK", float),
+        "density": ("density_kg_m3", "kg/m³", float),
+        "specific_heat_capacity": ("specific_heat_j_kgk", "J/kgK", float),
+        "thickness": ("thickness_m", "m", float),
+        "thermal_resistance": ("thermal_resistance_m2k_w", "m²K/W", float),
+        "solar_absorptance": ("solar_absorptance", "dimensionless (0-1)", float),
+        "thermal_absorptance": ("thermal_absorptance", "dimensionless (0-1)", float),
+        "thermal_transmittance": ("u_value", "W/m²K", float),
+        "solar_heat_gain_coefficient": ("shgc", "dimensionless (0-1)", float),
+        "moisture_properties": ("moisture_properties", "vapour mu / MC %", None),
+        "structural_strength": ("structural_strength", "MPa", None),
+        "durability_properties": ("durability_properties", "engineering class", None),
+    }
+
+    if prop_key not in prop_to_column:
+        raise HTTPException(status_code=400, detail=f"Unsupported property_name '{prop_key}'.")
+
+    col_name, default_unit, caster = prop_to_column[prop_key]
+    parsed_val = caster(req.value) if caster is not None else req.value
+
+    records[prop_key] = {
+        "value": parsed_val,
+        "unit": req.unit or default_unit,
+        "source_name": req.source_name.strip(),
+        "reference": req.reference.strip(),
+        "test_conditions": req.test_conditions.strip(),
+        "verification_status": "user_verified",
+        "verified_by": user.email if user else "Architect",
+        "notes": req.notes,
+    }
+
+    patch: Dict[str, Any] = {col_name: parsed_val}
+    if prop_key == "thermal_absorptance":
+        patch["emissivity"] = parsed_val
+
+    # Recompute derived thermal resistance & U-value when thickness or conductivity changes
+    new_thick = parsed_val if col_name == "thickness_m" else mat.thickness_m
+    new_cond = parsed_val if col_name == "conductivity_w_mk" else mat.conductivity_w_mk
+    if col_name in ("thickness_m", "conductivity_w_mk") and new_thick and new_cond and new_cond > 0:
+        r_calc = round(float(new_thick) / float(new_cond), 4)
+        patch["thermal_resistance_m2k_w"] = r_calc
+        records["thermal_resistance"] = {
+            "value": r_calc,
+            "unit": "m²K/W",
+            "source_name": req.source_name.strip(),
+            "reference": f"Derived R = d/k ({req.reference.strip()})",
+            "test_conditions": req.test_conditions.strip(),
+            "verification_status": "user_verified",
+            "verified_by": user.email if user else "Architect",
+        }
+        if mat.material_type in ("wall", "roof"):
+            r_films = 0.17 if mat.material_type == "wall" else 0.14
+            patch["u_value_w_m2k"] = round(1.0 / (r_calc + r_films), 2)
+
+    patch["property_records"] = records
+    patch["verification_status"] = _compute_overall_verification_status(records, mat.material_type)
+
+    updated = crud.update_material(db, material_id, patch)
+    return crud.material_model_to_dict(updated)
+
+
+@app.post("/api/materials/{material_id}/datasheet")
+async def upload_material_datasheet(
+    material_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
+):
+    """
+    Uploads a manufacturer technical datasheet or lab test report (PDF, PNG, JPG, CSV, TXT)
+    and links it to the material record for verification traceability.
+    """
+    mat = crud.get_material_by_id(db, material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="Material not found")
+
+    allowed_exts = (".pdf", ".png", ".jpg", ".jpeg", ".csv", ".txt")
+    fname = file.filename or "datasheet.pdf"
+    if not any(fname.lower().endswith(ext) for ext in allowed_exts):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported datasheet format. Upload PDF, PNG, JPG, CSV, or TXT.",
+        )
+
+    file_bytes = await file.read()
+    saved = save_material_datasheet(material_id, fname, file_bytes)
+    updated = crud.update_material(
+        db,
+        material_id,
+        {
+            "datasheet_filename": saved["datasheet_filename"],
+            "datasheet_path": saved["datasheet_path"],
+            "uploaded_by_user_id": user.id if user else mat.uploaded_by_user_id,
+        },
+    )
+    res = crud.material_model_to_dict(updated)
+    res["extracted_preview"] = saved["extracted_preview"]
+    return res
 
 @app.get("/api/materials/{material_id}")
 def get_material(material_id: str, db: Session = Depends(get_db)):
@@ -420,15 +756,42 @@ def delete_shelter(
         raise HTTPException(status_code=500, detail=f"Database error deleting shelter: {str(e)}")
 
 # ==========================================
-# SIMULATION & RECOMMENDATION (PERSIST TO MySQL)
+# ELMER FEM THERMAL SIMULATION & RECOMMENDATION (PERSIST TO MySQL)
 # ==========================================
 
-@app.post("/api/simulate", response_model=SimulationResult)
-def run_simulation(
-    req: SimulationRequest,
+@app.get("/api/thermal-simulation/health")
+def get_elmer_health():
+    """Verifies ElmerSolver, ElmerGrid, and ElmerGUI availability on the host."""
+    cfg = detect_elmer_installation(verify_execution=True)
+    return cfg.to_dict()
+
+
+@app.post("/api/thermal-simulation/validate-1d")
+async def validate_elmer_1d_analytical():
+    """Runs real ElmerSolver on the 1D 2-layer Brick+Concrete benchmark and checks analytical agreement."""
+    try:
+        return await run_in_threadpool(run_multilayer_analytical_validation)
+    except ElmerConfigurationError as e:
+        raise HTTPException(status_code=503, detail={"error_code": "ELMER_NOT_CONFIGURED", "message": str(e)})
+    except ElmerExecutionError as e:
+        raise HTTPException(status_code=500, detail={"error_code": "ELMER_EXECUTION_FAILED", "message": str(e)})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Validation error: {str(e)}")
+
+
+@app.post("/api/thermal-simulation/run")
+@app.post("/api/simulate")
+async def run_thermal_simulation(
+    req: ThermalSimulationRunRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    user = Depends(get_optional_current_user)
+    user=Depends(get_optional_current_user),
 ):
+    """
+    Executes a real Elmer FEM (ElmerGrid + ElmerSolver Heat Equation) thermal simulation.
+    Supports synchronous non-blocking threadpool execution (default) or background queued
+    execution (run_in_background=True).
+    """
     try:
         # Always use authenticated user's ID from token - never trust frontend user_id
         if user:
@@ -442,27 +805,163 @@ def run_simulation(
             if not user or user.id != existing_shelter.user_id:
                 raise HTTPException(
                     status_code=403,
-                    detail="Access denied: This shelter belongs to another user."
+                    detail="Access denied: This shelter belongs to another user.",
                 )
 
-        # Save or update shelter design in MySQL
+        # Ensure climate exists & is verified before creating shelter FK or launching Elmer
+        if req.climate_override:
+            validate_climate_for_simulation(req.climate_override, req.design.location_id)
+            if not crud.get_climate_by_id(db, req.design.location_id):
+                override_copy = dict(req.climate_override)
+                override_copy["id"] = req.design.location_id
+                crud.create_climate(db, override_copy)
+        else:
+            existing_clim = crud.get_climate_by_id(db, req.design.location_id)
+            validate_climate_for_simulation(existing_clim, req.design.location_id)
+
+        # Persist/update shelter design record in MySQL
         crud.create_shelter(db, req.design)
 
-        result = manager.run_simulation(
-            design=req.design,
-            engine_type=req.engine_type,
-            initial_temp_c=req.initial_temp_c,
-            db=db
+        if req.run_in_background:
+            sim_id = thermal_service.create_queued_job(req, user_id=user.id if user else None, db=db)
+            background_tasks.add_task(thermal_service.run_background, sim_id, req, user.id if user else None)
+            return {
+                "simulation_id": sim_id,
+                "shelter_id": req.design.id,
+                "simulation_type": req.simulation_type,
+                "status": "queued",
+                "message": "Elmer FEM simulation queued in background.",
+            }
+
+        result = await run_in_threadpool(
+            thermal_service.execute_simulation,
+            req,
+            None,
+            user.id if user else None,
+            db,
         )
-
-        # Persist simulation result to MySQL simulations table
-        crud.save_simulation(db, result, req.design.id)
-
         return result
     except HTTPException:
         raise
+    except WeatherUnavailableError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "WEATHER_UNAVAILABLE", "message": str(e), "requires_epw_upload": True},
+        )
+    except MaterialDataUnavailableError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error_code": "MATERIAL_UNAVAILABLE",
+                "message": str(e),
+                "missing_properties": e.missing_properties,
+            },
+        )
+    except ElmerConfigurationError as e:
+        raise HTTPException(
+            status_code=503,
+            detail={"error_code": "ELMER_NOT_CONFIGURED", "message": str(e)},
+        )
+    except ElmerExecutionError as e:
+        raise HTTPException(
+            status_code=500,
+            detail={"error_code": "ELMER_EXECUTION_FAILED", "message": str(e)},
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Simulation error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Elmer simulation error: {str(e)}")
+
+
+@app.get("/api/thermal-simulation/{simulation_id}")
+def get_thermal_simulation(simulation_id: str, db: Session = Depends(get_db)):
+    """Returns simulation status, MySQL metadata, and parsed results if completed."""
+    rec = crud.get_thermal_simulation_by_id(db, simulation_id)
+    status_obj = thermal_service.get_job_status(simulation_id, db=db)
+    if not rec and not status_obj:
+        raise HTTPException(status_code=404, detail="Thermal simulation not found")
+    res = thermal_service.get_job_result(simulation_id, db=db)
+    return {
+        "simulation_id": simulation_id,
+        "status": status_obj.status if status_obj else (rec.simulation_status if rec else "unknown"),
+        "progress_stage": status_obj.progress_stage if status_obj else None,
+        "error_message": status_obj.error_message if status_obj else None,
+        "simulation_type": rec.simulation_type if rec else (status_obj.simulation_type if status_obj else None),
+        "shelter_id": rec.shelter_id if rec else (status_obj.shelter_id if status_obj else None),
+        "weather_conditions": rec.weather_conditions if rec else None,
+        "material_configuration": rec.material_configuration if rec else None,
+        "created_at": str(rec.created_at) if rec and rec.created_at else None,
+        "completed_at": str(rec.completed_at) if rec and rec.completed_at else None,
+        "results": res.model_dump() if res else None,
+    }
+
+
+@app.get("/api/thermal-simulation/{simulation_id}/status", response_model=ThermalSimulationStatusResponse)
+def get_thermal_simulation_status(simulation_id: str, db: Session = Depends(get_db)):
+    status_obj = thermal_service.get_job_status(simulation_id, db=db)
+    if not status_obj:
+        raise HTTPException(status_code=404, detail="Thermal simulation not found")
+    return status_obj
+
+
+@app.get("/api/thermal-simulation/{simulation_id}/results", response_model=ThermalSimulationResult)
+def get_thermal_simulation_results(simulation_id: str, db: Session = Depends(get_db)):
+    res = thermal_service.get_job_result(simulation_id, db=db)
+    if not res:
+        status_obj = thermal_service.get_job_status(simulation_id, db=db)
+        if not status_obj:
+            raise HTTPException(status_code=404, detail="Thermal simulation not found")
+        if status_obj.status == "failed":
+            raise HTTPException(status_code=500, detail=status_obj.error_message or "Elmer simulation failed")
+        raise HTTPException(status_code=409, detail=f"Simulation is still {status_obj.status}")
+    return res
+
+
+@app.get("/api/thermal-simulation/{simulation_id}/download")
+def download_thermal_simulation_artifact(
+    simulation_id: str,
+    artifact: str = "vtu",
+    db: Session = Depends(get_db),
+):
+    """Downloads real Elmer FEM artifacts: vtu | scalars | sif | log | json."""
+    if "/" in simulation_id or "\\" in simulation_id or ".." in simulation_id:
+        raise HTTPException(status_code=400, detail="Invalid simulation_id")
+    sim_dir = os.path.join(SIMULATIONS_ROOT, simulation_id)
+    if not os.path.isdir(sim_dir):
+        rec = crud.get_thermal_simulation_by_id(db, simulation_id)
+        if not rec or not rec.result_location:
+            raise HTTPException(status_code=404, detail="Simulation artifacts directory not found")
+        sim_dir = os.path.dirname(rec.result_location)
+
+    if artifact == "vtu":
+        results_dir = os.path.join(sim_dir, "results")
+        vtus = sorted(f for f in os.listdir(results_dir) if f.endswith(".vtu")) if os.path.isdir(results_dir) else []
+        if not vtus:
+            raise HTTPException(status_code=404, detail="VTU output file not found")
+        path = os.path.join(results_dir, vtus[-1])
+        return FileResponse(path, filename=f"{simulation_id}_{vtus[-1]}", media_type="application/xml")
+    if artifact == "scalars":
+        path = os.path.join(sim_dir, "results", "scalars.dat")
+        if not os.path.isfile(path):
+            raise HTTPException(status_code=404, detail="scalars.dat not found")
+        return FileResponse(path, filename=f"{simulation_id}_scalars.dat", media_type="text/plain")
+    if artifact == "sif":
+        path = os.path.join(sim_dir, "shelter.sif")
+        if not os.path.isfile(path):
+            raise HTTPException(status_code=404, detail="shelter.sif not found")
+        return FileResponse(path, filename=f"{simulation_id}_shelter.sif", media_type="text/plain")
+    if artifact == "log":
+        path = os.path.join(sim_dir, "elmer_solver.log")
+        if not os.path.isfile(path):
+            raise HTTPException(status_code=404, detail="elmer_solver.log not found")
+        return FileResponse(path, filename=f"{simulation_id}_elmer_solver.log", media_type="text/plain")
+    if artifact == "json":
+        path = os.path.join(sim_dir, "elmer_result.json")
+        if not os.path.isfile(path):
+            raise HTTPException(status_code=404, detail="elmer_result.json not found")
+        return FileResponse(path, filename=f"{simulation_id}_result.json", media_type="application/json")
+    raise HTTPException(status_code=400, detail="Unsupported artifact type. Use vtu, scalars, sif, log, or json.")
+
 
 @app.get("/api/simulations/{sim_id}")
 def get_simulation(
@@ -527,7 +1026,7 @@ def delete_simulation(
         raise HTTPException(status_code=500, detail=f"Database error deleting simulation: {str(e)}")
 
 @app.post("/api/recommend", response_model=ComparisonResponse)
-def get_recommendation(
+async def get_recommendation(
     design: ShelterDesign,
     db: Session = Depends(get_db),
     user = Depends(get_optional_current_user)
@@ -535,31 +1034,47 @@ def get_recommendation(
     try:
         if user:
             design.user_id = user.id
+        else:
+            design.user_id = None
 
         existing = db.query(ShelterModel).filter(ShelterModel.id == design.id).first()
         if existing and existing.user_id:
             if not user or user.id != existing.user_id:
                 raise HTTPException(status_code=403, detail="Access denied: You do not own this shelter.")
+
+        existing_clim = crud.get_climate_by_id(db, design.location_id)
+        validate_climate_for_simulation(existing_clim, design.location_id)
 
         # Save base shelter design in MySQL
         crud.create_shelter(db, design)
 
-        comparison = manager.generate_recommendation(design, db=db)
+        comparison = await run_in_threadpool(thermal_service.generate_elmer_recommendation, design, db)
 
-        if user:
-            comparison.recommended_design.user_id = user.id
+        comparison.recommended_design.user_id = user.id if user else None
 
         # Save recommended shelter design in MySQL
         crud.create_shelter(db, comparison.recommended_design)
-
         return comparison
     except HTTPException:
         raise
+    except WeatherUnavailableError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "WEATHER_UNAVAILABLE", "message": str(e), "requires_epw_upload": True},
+        )
+    except MaterialDataUnavailableError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "MATERIAL_UNAVAILABLE", "message": str(e), "missing_properties": e.missing_properties},
+        )
+    except ElmerConfigurationError as e:
+        raise HTTPException(status_code=503, detail={"error_code": "ELMER_NOT_CONFIGURED", "message": str(e)})
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Recommendation error: {str(e)}")
 
+
 @app.post("/api/report", response_model=DesignReport)
-def generate_report(
+async def generate_report(
     design: ShelterDesign,
     db: Session = Depends(get_db),
     user = Depends(get_optional_current_user)
@@ -567,23 +1082,36 @@ def generate_report(
     try:
         if user:
             design.user_id = user.id
+        else:
+            design.user_id = None
 
         existing = db.query(ShelterModel).filter(ShelterModel.id == design.id).first()
         if existing and existing.user_id:
             if not user or user.id != existing.user_id:
                 raise HTTPException(status_code=403, detail="Access denied: You do not own this shelter.")
 
+        existing_clim = crud.get_climate_by_id(db, design.location_id)
+        validate_climate_for_simulation(existing_clim, design.location_id)
+
         # Save shelter design in MySQL
         crud.create_shelter(db, design)
-
-        report = manager.generate_report(design, db=db)
-
-        # Save report in MySQL design_reports table
+        report = await run_in_threadpool(thermal_service.generate_elmer_report, design, db)
         crud.save_report(db, report, design.id)
-
         return report
     except HTTPException:
         raise
+    except WeatherUnavailableError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "WEATHER_UNAVAILABLE", "message": str(e), "requires_epw_upload": True},
+        )
+    except MaterialDataUnavailableError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "MATERIAL_UNAVAILABLE", "message": str(e), "missing_properties": e.missing_properties},
+        )
+    except ElmerConfigurationError as e:
+        raise HTTPException(status_code=503, detail={"error_code": "ELMER_NOT_CONFIGURED", "message": str(e)})
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Report generation error: {str(e)}")
 
@@ -808,9 +1336,18 @@ def get_architect_project(
 
     db_proj = crud.get_user_project_by_id(db, project_id, current_user.id) or db.query(ShelterModel).filter(ShelterModel.id == project_id).first()
     summary = crud.shelter_model_to_summary(db_proj, db)
-    latest_sim = crud.get_latest_simulation_by_shelter(db, project_id)
+    latest_elmer = crud.get_latest_thermal_simulation_by_shelter(db, project_id)
+    elmer_data = None
+    if latest_elmer:
+        res_obj = thermal_service.get_job_result(latest_elmer.simulation_id, db=db)
+        if res_obj:
+            elmer_data = res_obj.model_dump()
+
+    latest_sim = crud.get_latest_simulation_by_shelter(db, project_id) if elmer_data is None else None
     sim_data = None
-    if latest_sim:
+    if elmer_data:
+        sim_data = thermal_service.to_comparison_simulation_result(ThermalSimulationResult(**elmer_data)).model_dump()
+    elif latest_sim:
         sim_data = {
             "id": latest_sim.id,
             "engine_used": latest_sim.engine_used,
@@ -832,7 +1369,8 @@ def get_architect_project(
     return {
         "project": summary,
         "design": project.model_dump(),
-        "latest_simulation": sim_data
+        "latest_simulation": sim_data,
+        "latest_thermal_simulation": elmer_data,
     }
 
 @app.put("/api/workspace/projects/{project_id}", response_model=ProjectSummaryResponse)
@@ -1007,8 +1545,11 @@ def get_default_temperature_graph(location_id: Optional[str] = None, db: Session
         design = crud.get_default_shelter(db)
         if location_id:
             design.location_id = location_id
-        result = manager.run_simulation(design=design, db=db)
-        image_bytes = generate_temperature_chart(result.hourly_data)
+        res = thermal_service.execute_simulation(
+            ThermalSimulationRunRequest(design=design, simulation_type="transient"),
+            db=db,
+        )
+        image_bytes = generate_temperature_chart(res.hourly_data)
         return Response(content=image_bytes, media_type="image/png")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Graph generation error: {str(e)}")

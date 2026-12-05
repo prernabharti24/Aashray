@@ -282,7 +282,17 @@ export function getEnvironmentalState(
   },
   liveWeather?: LiveWeatherData | null
 ): EnvironmentalState {
-  const geo = getGeoForClimate(climate);
+  const geo = LOCATION_GEO[climate.id] || {
+    id: climate.id,
+    name: climate.name,
+    latitude: climate.latitude,
+    longitude: climate.longitude ?? 77.2,
+    elevation_m: climate.altitude_m ?? 250,
+    typicalSummerDay: 165,
+    typicalWinterDay: 15,
+    typicalMonsoonDay: 200,
+    prevailingWindDirDeg: climate.hourly_wind_direction?.[12] ?? 240,
+  };
   
   // Determine Day of Year according to Mode or Scenario
   let dayOfYear = geo.typicalSummerDay;
@@ -302,7 +312,9 @@ export function getEnvironmentalState(
   let tempC = interpolateHourly(climate.hourly_outdoor_temp, hour);
   let solarW = interpolateHourly(climate.hourly_solar_irradiance, hour);
   let windSpeed = interpolateHourly(climate.hourly_wind_speed, hour);
-  let windDir = geo.prevailingWindDirDeg;
+  let windDir = climate.hourly_wind_direction?.length
+    ? interpolateHourly(climate.hourly_wind_direction, hour)
+    : geo.prevailingWindDirDeg;
   let rainMmH = 0;
   let isActiveSnowfall = false;
   let snowfallRate = 0.0;

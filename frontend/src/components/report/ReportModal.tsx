@@ -8,6 +8,7 @@ export const ReportModal: React.FC = () => {
     setIsReportOpen,
     currentDesign,
     simulationResult,
+    thermalResult,
     climates,
     materials
   } = useShelter();
@@ -95,7 +96,16 @@ export const ReportModal: React.FC = () => {
               </h3>
               <p><strong>Location:</strong> {activeClimate.name}</p>
               <p><strong>Region / Altitude:</strong> {activeClimate.region} ({activeClimate.altitude_m}m)</p>
-              <p><strong>Design Peak:</strong> {activeClimate.design_day}</p>
+              <p>
+                <strong>Weather Data Type:</strong>{' '}
+                {activeClimate.data_type === 'live_weather'
+                  ? 'Live Weather'
+                  : activeClimate.data_type === 'historical_observations'
+                  ? 'Historical Observations'
+                  : 'Typical Meteorological (TMY / EPW)'}
+              </p>
+              <p><strong>Meteorological Source:</strong> {activeClimate.source_name || 'Verified Reference Dataset'}</p>
+              <p><strong>Observation Period:</strong> {activeClimate.observation_period || activeClimate.design_day}</p>
               <p><strong>Diurnal Ambient Range:</strong> {Math.min(...activeClimate.hourly_outdoor_temp)}°C to {Math.max(...activeClimate.hourly_outdoor_temp)}°C</p>
               <p><strong>Peak Solar Irradiance:</strong> {Math.max(...activeClimate.hourly_solar_irradiance)} W/m²</p>
             </div>
@@ -118,19 +128,40 @@ export const ReportModal: React.FC = () => {
               <tbody>
                 <tr>
                   <td className="p-2 border border-[#E0DED3] font-bold">Exterior Walls</td>
-                  <td className="p-2 border border-[#E0DED3]">{wallMat.name}</td>
+                  <td className="p-2 border border-[#E0DED3]">
+                    {wallMat.name}
+                    {wallMat.property_records?.thermal_conductivity?.source_name && (
+                      <span className="block text-[10px] text-gray-500">
+                        Source: {wallMat.property_records.thermal_conductivity.source_name} ({wallMat.verification_status || 'verified'})
+                      </span>
+                    )}
+                  </td>
                   <td className="p-2 border border-[#E0DED3]">{wallMat.u_value_w_m2k || '2.2'} W/m²K</td>
                   <td className="p-2 border border-[#E0DED3]">{wallMat.thermal_mass_rating || 'Moderate'}</td>
                 </tr>
                 <tr>
                   <td className="p-2 border border-[#E0DED3] font-bold">Roof Deck</td>
-                  <td className="p-2 border border-[#E0DED3]">{roofMat.name}</td>
+                  <td className="p-2 border border-[#E0DED3]">
+                    {roofMat.name}
+                    {roofMat.property_records?.thermal_conductivity?.source_name && (
+                      <span className="block text-[10px] text-gray-500">
+                        Source: {roofMat.property_records.thermal_conductivity.source_name} ({roofMat.verification_status || 'verified'})
+                      </span>
+                    )}
+                  </td>
                   <td className="p-2 border border-[#E0DED3]">{roofMat.u_value_w_m2k || '3.4'} W/m²K</td>
                   <td className="p-2 border border-[#E0DED3]">Overhead Radiation Surface</td>
                 </tr>
                 <tr>
                   <td className="p-2 border border-[#E0DED3] font-bold">Thermal Insulation</td>
-                  <td className="p-2 border border-[#E0DED3]">{insulMat.name}</td>
+                  <td className="p-2 border border-[#E0DED3]">
+                    {insulMat.name}
+                    {insulMat.property_records?.thermal_conductivity?.source_name && insulMat.id !== 'none' && (
+                      <span className="block text-[10px] text-gray-500">
+                        Source: {insulMat.property_records.thermal_conductivity.source_name}
+                      </span>
+                    )}
+                  </td>
                   <td className="p-2 border border-[#E0DED3]">Factor: {insulMat.u_reduction_factor || 1.0}</td>
                   <td className="p-2 border border-[#E0DED3]">{insulMat.is_local_earth ? 'Bio-Based Straw' : 'Synthetic / None'}</td>
                 </tr>
@@ -179,15 +210,22 @@ export const ReportModal: React.FC = () => {
             <p><strong>Comfort Verdict:</strong> {simulationResult.comfort_verdict}</p>
           </div>
 
-          {/* Section 5: Engineering Assumptions & Limitations */}
+          {/* Section 6: Engineering Assumptions & Elmer FEM Solver Notes */}
           <div className="border-t border-[#E8E6DB] pt-4 space-y-2 text-[11px] text-gray-500">
             <h4 className="font-bold text-forest uppercase tracking-wider">
-              6. Model Assumptions & Limitations (DRDO SIH26051)
+              6. Elmer FEM Solver Configuration &amp; Limitations (DRDO SIH26051)
             </h4>
             <ul className="list-disc pl-5 space-y-1">
-              <li>Calculations performed using AASHRAY 1D Reduced-Order Transient Thermal Solver (sol-air surface boundary conditions, multi-layer thermal resistance, and dynamic inner-layer thermal mass capacitance).</li>
-              <li>Results reflect unheated passive thermal response under typical peak design days.</li>
-              <li>ANSYS Finite Element / CFD bridge connector architecture is enabled for future high-resolution meshed validation.</li>
+              <li>
+                Calculations executed using <strong>Elmer FEM ({thermalResult?.solver_metadata?.solver_version || 'ElmerSolver HeatSolve & FluxSolver'})</strong> solving the 3D heat conduction equation ρCₚ(∂T/∂t) = ∇·(k∇T) + Q across multi-body hexahedral meshes generated by ElmerGrid.
+              </li>
+              {thermalResult?.solver_metadata && (
+                <li>
+                  Mesh resolution: {thermalResult.solver_metadata.mesh_nodes.toLocaleString()} nodes / {thermalResult.solver_metadata.mesh_elements.toLocaleString()} volume elements (solved in {thermalResult.solver_metadata.execution_time_sec}s; job ID <span className="font-mono">{thermalResult.simulation_id}</span>).
+                </li>
+              )}
+              <li>Boundary conditions apply verified location meteorological series (outdoor air temperature, solar irradiance via directional Sol-Air temperature, wind-speed convection coefficients, and ground coupling).</li>
+              <li>Results reflect unheated passive thermal response using verified thermophysical properties from NIST SRD 81 / BEE ECBC / manufacturer datasheets.</li>
             </ul>
           </div>
 

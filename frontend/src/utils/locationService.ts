@@ -1,4 +1,5 @@
 import type { Climate } from '../types';
+import { fetchRealWeatherApi } from '../services/api';
 
 export interface CityLocation {
   id: string;
@@ -390,99 +391,96 @@ export async function reverseGeocodeCoordinates(lat: number, lon: number): Promi
     // Offline or timeout
   }
 
-  // Fallback to nearest city
-  const nearest = getNearestLocation(lat, lon);
+  // Fallback without substituting another city's weather
   return {
-    ...nearest,
-    id: `gps_${Date.now()}`,
-    name: `${nearest.name} (Near Your GPS)`,
-    latitude: Number(lat.toFixed(2)),
-    longitude: Number(lon.toFixed(2)),
-    description: `Detected approximate coordinate: ${lat.toFixed(2)}°N, ${lon.toFixed(2)}°E.`
+    id: `gps_${Math.abs(Math.round(lat * 100))}_${Math.abs(Math.round(lon * 100))}`,
+    name: `Site (${lat.toFixed(2)}°N, ${lon.toFixed(2)}°E)`,
+    region: `Coordinates ${lat.toFixed(3)}°, ${lon.toFixed(3)}°`,
+    country: '',
+    latitude: Number(lat.toFixed(3)),
+    longitude: Number(lon.toFixed(3)),
+    elevation_m: 0,
+    climate_category: 'Composite Climate',
+    description: `Exact GPS coordinates (${lat.toFixed(3)}°N, ${lon.toFixed(3)}°E). Real meteorological retrieval required.`
   };
 }
 
 /**
- * Generates an accurate, physically plausible 24-hour diurnal Climate profile for any custom city worldwide.
+ * Retrieves verified real meteorological data (live forecast or historical ERA5 observations)
+ * for any location worldwide. Never generates synthetic/random weather or substitutes another location.
  */
-export function generateClimateForLocation(city: CityLocation): Climate {
-  const lat = city.latitude;
-  const alt = city.elevation_m;
-  const cat = city.climate_category;
-
-  let baseMiddayTemp = Math.abs(lat) > 30 ? 28.0 : 32.0;
-  let diurnalSwing = 14.0;
-  let baseSolarPeak = 950;
-  let baseWind = 3.5;
-  let groundT = 20.0;
-  let focus = "Balanced high thermal mass and cross-ventilation flexibility.";
-
-  if (cat === 'Cold and Arid' || cat === 'Extreme Cold') {
-    baseMiddayTemp = Math.max(-10.0, 4.0 - (alt / 1000) * 4.5);
-    diurnalSwing = 18.0;
-    baseSolarPeak = 920;
-    baseWind = 6.0;
-    groundT = Math.min(2.0, baseMiddayTemp - 4.0);
-    focus = "High thermal mass for night heat retention, heavy roof insulation, double glazed south-facing windows for solar heat trap.";
-  } else if (cat === 'Hot and Arid') {
-    baseMiddayTemp = 44.0;
-    diurnalSwing = 19.0;
-    baseSolarPeak = 1040;
-    baseWind = 4.2;
-    groundT = 30.0;
-    focus = "Thick sandstone/earth walls for time-lag thermal damping, shaded roof overhangs, minimal west glazed openings.";
-  } else if (cat === 'Humid and Rainy') {
-    baseMiddayTemp = 24.0;
-    diurnalSwing = 8.0;
-    baseSolarPeak = 580;
-    baseWind = 3.0;
-    groundT = 18.0;
-    focus = "Moisture barrier with local bamboo-timber hybrid walls, steep slope roof drainage and extended overhangs.";
-  } else if (cat === 'Moderate / Temperate') {
-    baseMiddayTemp = 29.0;
-    diurnalSwing = 11.0;
-    baseSolarPeak = 880;
-    baseWind = 3.2;
-    groundT = 22.0;
-    focus = "Cross-ventilation priority, breathable earthen plaster, shaded pergolas.";
-  }
-
-  // 24-hour sinusoidal outdoor temperature curve
-  const hourlyOutdoorTemp: number[] = [];
-  const hourlySolar: number[] = [];
-  const hourlyWind: number[] = [];
-
-  for (let h = 0; h < 24; h++) {
-    // Temperature peaks around 14:00 (2 PM), minimum around 05:00 (5 AM)
-    const tCycle = Math.sin(((h - 8) / 24) * 2 * Math.PI);
-    const temp = (baseMiddayTemp - diurnalSwing / 2) + (diurnalSwing / 2) * tCycle;
-    hourlyOutdoorTemp.push(Number(temp.toFixed(1)));
-
-    // Solar irradiance curve (positive between 06:00 and 18:00)
-    let solarVal = 0;
-    if (h >= 6 && h <= 18) {
-      const solarFrac = Math.sin(((h - 6) / 12) * Math.PI);
-      solarVal = Math.round(baseSolarPeak * Math.max(0, solarFrac));
+export async function fetchVerifiedClimateForLocation(
+  city: CityLocation,
+  mode: 'live' | 'historical' = 'live',
+  date?: string
+): Promise<Climate> {
+  try {
+    return await fetchRealWeatherApi({
+      location_id: city.id,
+      location_name: city.name,
+      region: city.region ? `${city.region}${city.country ? ', ' + city.country : ''}` : city.country,
+      latitude: city.latitude,
+      longitude: city.longitude,
+      altitude_m: city.elevation_m,
+      mode,
+      date,
+      save_to_db: true
+    });
+  } catch (backendErr: any) {
+    // Only attempt direct Open-Meteo fallback if backend itself was unreachable (network/offline)
+    const msg = backendErr?.message || '';
+    const isBackendUnreachable = msg.includes('Failed to fetch') || msg.includes('NetworkError');
+    if (!isBackendUnreachable) {
+      throw backendErr;
     }
-    hourlySolar.push(solarVal);
 
-    // Wind speed slightly higher in afternoon
-    const windFrac = 0.75 + 0.35 * Math.sin(((h - 10) / 24) * 2 * Math.PI);
-    hourlyWind.push(Number((baseWind * windFrac).toFixed(1)));
+    const hourlyVars = 'temperature_2m,relative_humidity_2m,shortwave_radiation,wind_speed_10m,wind_direction_10m';
+    const base = mode === 'historical' && date
+      ? `https://archive-api.open-meteo.com/v1/archive?latitude=${city.latitude}&longitude=${city.longitude}&start_date=${date}&end_date=${date}&hourly=${hourlyVars}&wind_speed_unit=ms&timezone=auto`
+      : `https://api.open-meteo.com/v1/forecast?latitude=${city.latitude}&longitude=${city.longitude}&hourly=${hourlyVars}&wind_speed_unit=ms&forecast_days=1&timezone=auto`;
+
+    const res = await fetch(base);
+    if (!res.ok) {
+      throw new Error(
+        `Weather data unavailable for ${city.name}. Please upload a valid EnergyPlus .epw weather file or provide verified observations.`
+      );
+    }
+    const payload = await res.json();
+    const h = payload.hourly;
+    if (!h?.temperature_2m || h.temperature_2m.length < 24) {
+      throw new Error(
+        `Incomplete meteorological data for ${city.name}. Please upload a valid .epw weather file.`
+      );
+    }
+
+    const t24: number[] = h.temperature_2m.slice(0, 24).map((v: number) => Number(v.toFixed(1)));
+    const rh24: number[] = (h.relative_humidity_2m || []).slice(0, 24).map((v: number) => Number(v.toFixed(1)));
+    const sol24: number[] = (h.shortwave_radiation || []).slice(0, 24).map((v: number) => Number(v.toFixed(1)));
+    const ws24: number[] = (h.wind_speed_10m || []).slice(0, 24).map((v: number) => Number(v.toFixed(1)));
+    const wd24: number[] = (h.wind_direction_10m || []).slice(0, 24).map((v: number) => Number(v.toFixed(1)));
+    const meanT = t24.reduce((a, b) => a + b, 0) / 24;
+
+    return {
+      id: city.id,
+      name: `${city.name} (${mode === 'live' ? 'Live' : 'Observed'})`,
+      region: city.region || city.country,
+      altitude_m: city.elevation_m,
+      description: `Real meteorological observations retrieved for ${city.name} (${city.latitude.toFixed(2)}°, ${city.longitude.toFixed(2)}°).`,
+      latitude: city.latitude,
+      longitude: city.longitude,
+      design_day: mode === 'historical' && date ? `Historical Observations (${date})` : 'Live 24h Weather',
+      hourly_outdoor_temp: t24,
+      hourly_relative_humidity: rh24,
+      hourly_solar_irradiance: sol24,
+      hourly_wind_speed: ws24,
+      hourly_wind_direction: wd24,
+      ground_temp: Number(meanT.toFixed(1)),
+      recommended_focus: 'Retrieved from documented Open-Meteo meteorological endpoint.',
+      data_type: mode === 'historical' ? 'historical_observations' : 'live_weather',
+      source_name: mode === 'historical' ? 'Open-Meteo ERA5 Historical Archive' : 'Open-Meteo Live Meteorological API',
+      source_reference: base,
+      observation_period: mode === 'historical' && date ? `Observed Date: ${date}` : 'Live 24h Diurnal Window',
+      verification_status: 'verified'
+    };
   }
-
-  return {
-    id: city.id,
-    name: `${city.name} (${city.climate_category})`,
-    region: city.region,
-    altitude_m: city.elevation_m,
-    description: city.description,
-    latitude: city.latitude,
-    design_day: "Microclimate Peak Assessment",
-    hourly_outdoor_temp: hourlyOutdoorTemp,
-    hourly_solar_irradiance: hourlySolar,
-    hourly_wind_speed: hourlyWind,
-    ground_temp: groundT,
-    recommended_focus: focus
-  };
 }

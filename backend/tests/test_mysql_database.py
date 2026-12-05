@@ -4,7 +4,8 @@ from sqlalchemy import text
 from backend.database import SessionLocal, init_db, engine
 from backend import crud
 from backend.models import ShelterDesign, AdvancedSettings
-from backend.physics.simulation_manager import SimulationManager
+from backend.thermal_simulation.simulation_models import ThermalSimulationRunRequest
+from backend.thermal_simulation.simulation_service import ThermalSimulationService
 
 @pytest.fixture(scope="function")
 def db_session():
@@ -119,23 +120,29 @@ def test_mysql_simulation_persistence(db_session):
     )
     crud.create_shelter(db_session, shelter)
 
-    manager = SimulationManager(db=db_session)
-    res = manager.run_simulation(shelter, db=db_session)
+    service = ThermalSimulationService()
+    res = service.execute_simulation(
+        ThermalSimulationRunRequest(design=shelter, simulation_type="steady_state", steady_state_hour=2),
+        db=db_session,
+    )
 
-    # Persist to MySQL
-    sim_record = crud.save_simulation(db_session, res, shelter_id)
-    assert sim_record.id is not None
+    # Persist to MySQL thermal_simulations
+    sim_record = crud.get_thermal_simulation_by_id(db_session, res.simulation_id)
+    assert sim_record is not None
     assert sim_record.shelter_id == shelter_id
-    assert sim_record.temp_at_2am == res.temp_at_2am
+    assert sim_record.simulation_status == "completed"
+    assert sim_record.result_location and sim_record.solver_log_location
 
     # Query back
-    latest = crud.get_latest_simulation_by_shelter(db_session, shelter_id)
+    latest = crud.get_latest_thermal_simulation_by_shelter(db_session, shelter_id)
     assert latest is not None
-    assert latest.temp_at_2am == res.temp_at_2am
+    assert latest.simulation_id == res.simulation_id
 
     # Clean up (Cascade will remove simulations)
     crud.delete_shelter(db_session, shelter_id)
-    assert crud.get_simulation_by_id(db_session, sim_record.id) is None
+    assert crud.get_thermal_simulation_by_id(db_session, res.simulation_id) is None
+    import shutil
+    shutil.rmtree(res.solver_metadata.simulation_dir, ignore_errors=True)
 
 def test_mysql_user_crud(db_session):
     user_id = "test_user_drdo"
