@@ -237,6 +237,54 @@ def run_migration():
         ), {"db": DB_NAME}).fetchall()
         print(f"  shelters -> materials FKs: {len(mat_fks)} column references {[f[1] for f in mat_fks]} ✓")
 
+        # ── Step 7: Ensure optimization_runs columns match OptimizationRunModel ──
+        print("\n[Step 7] Verifying optimization_runs columns...")
+        opt_table = conn.execute(text(
+            "SELECT TABLE_NAME FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA = :db AND TABLE_NAME = 'optimization_runs'"
+        ), {"db": DB_NAME}).fetchone()
+        if opt_table:
+            opt_cols = [
+                ("shelter_id", "VARCHAR(100) NULL"),
+                ("user_id", "VARCHAR(100) NULL"),
+                ("status", "VARCHAR(50) NOT NULL DEFAULT 'pending'"),
+                ("engine", "VARCHAR(50) NOT NULL DEFAULT 'elmer_fem'"),
+                ("progress_stage", "VARCHAR(200) NULL"),
+                ("error_message", "TEXT NULL"),
+                ("initial_simulation_id", "VARCHAR(100) NULL"),
+                ("optimized_simulation_id", "VARCHAR(100) NULL"),
+                ("climate_dataset_id", "VARCHAR(80) NULL"),
+                ("climate_dataset_hash", "VARCHAR(64) NULL"),
+                ("climate_regime", "VARCHAR(50) NULL"),
+                ("objective_name", "VARCHAR(150) NULL"),
+                ("current_score", "FLOAT NULL"),
+                ("optimized_score", "FLOAT NULL"),
+                ("recommendation_status", "VARCHAR(40) NOT NULL DEFAULT 'pending'"),
+                ("changes_json", "JSON NULL"),
+                ("reasoning_json", "JSON NULL"),
+                ("current_design_json", "JSON NULL"),
+                ("optimized_design_json", "JSON NULL"),
+                ("current_geometry_json", "JSON NULL"),
+                ("optimized_geometry_json", "JSON NULL"),
+                ("thickness_overrides_json", "JSON NULL"),
+                ("created_at", "DATETIME DEFAULT CURRENT_TIMESTAMP"),
+                ("completed_at", "DATETIME NULL"),
+            ]
+            added = []
+            for col_name, col_def in opt_cols:
+                col_row = conn.execute(text("SHOW COLUMNS FROM optimization_runs LIKE :col"), {"col": col_name}).fetchone()
+                if not col_row:
+                    conn.execute(text(f"ALTER TABLE optimization_runs ADD COLUMN {col_name} {col_def}"))
+                    conn.commit()
+                    added.append(col_name)
+                elif col_name in ("status", "engine") and col_row[4] is None:
+                    conn.execute(text(f"ALTER TABLE optimization_runs MODIFY COLUMN {col_name} {col_def}"))
+                    conn.commit()
+                    added.append(f"{col_name}(default)")
+            print(f"  optimization_runs added missing columns: {added if added else 'none (all present)'} ✓")
+        else:
+            print("  optimization_runs table does not exist yet (created by init_db).")
+
         # ── Final Summary ─────────────────────────────────────────
         print("\n" + "=" * 65)
         print("Schema Optimization Complete!")

@@ -6,6 +6,19 @@ export interface AdvancedSettings {
   internal_heat_gain_w: number;
   ground_coupling_factor: number;
   time_step_sec: number;
+  custom_rooms?: ArchitecturalRoom[];
+  custom_partitions?: ArchitecturalWallSegment[];
+  custom_doors?: ArchitecturalDoor[];
+  custom_windows?: ArchitecturalWindow[];
+  wall_thickness_override_m?: number;
+  roof_type_override?: 'gable' | 'flat' | 'shed';
+  extracted_layout?: {
+    source?: string;
+    rooms?: ArchitecturalRoom[];
+    partitions?: ArchitecturalWallSegment[];
+    doors?: ArchitecturalDoor[];
+    windows?: ArchitecturalWindow[];
+  } | null;
 }
 
 export interface ShelterDesign {
@@ -187,6 +200,19 @@ export interface ThermalSimulationResult {
   material_performance: MaterialThermalContribution[];
   hourly_data: ElmerHourlyPoint[];
   surface_temperatures_3d: Record<string, number>;
+  nodal_temperature_samples?: Array<{
+    x_m: number;
+    y_m: number;
+    z_m: number;
+    temperature_c: number;
+  }>;
+  geometry?: ArchitecturalGeometry | {
+    fingerprint?: string;
+    parameters?: Record<string, number | string>;
+    components?: Array<Record<string, unknown>>;
+    limitations?: string[];
+    envelope?: Record<string, unknown>;
+  };
   nodal_temperature_range_c: {
     min_c?: number;
     max_c?: number;
@@ -399,6 +425,145 @@ export interface ComparisonMetric {
   explanation: string;
 }
 
+export interface ArchitecturalWallSegment {
+  id: string;
+  role: 'exterior' | 'partition' | 'wing' | string;
+  axis: 'x' | 'z' | string;
+  x: number;
+  z: number;
+  length_m: number;
+  thickness_m: number;
+  structural_thickness_m?: number;
+  height_m: number;
+  y_bottom_m: number;
+  facade: 'front' | 'back' | 'left' | 'right' | 'interior' | string;
+  material_id: string;
+  has_insulation: boolean;
+  insulation_thickness_m: number;
+  is_open: boolean;
+}
+
+export interface ArchitecturalDoor {
+  id: string;
+  facade: 'front' | 'back' | 'left' | 'right' | string;
+  x: number;
+  z: number;
+  y_bottom_m: number;
+  width_m: number;
+  height_m: number;
+  swing: 'inward' | 'outward' | 'sliding' | string;
+  hinge: 'left' | 'right' | string;
+  label: string;
+  simulated_in_fem?: boolean;
+}
+
+export interface ArchitecturalWindow {
+  id: string;
+  facade: 'front' | 'back' | 'left' | 'right' | string;
+  x: number;
+  z: number;
+  sill_height_m: number;
+  width_m: number;
+  height_m: number;
+  glazing_id: string;
+  label: string;
+  orientation_deg: number;
+}
+
+export interface ArchitecturalRoom {
+  id: string;
+  label: string;
+  purpose: string;
+  x: number;
+  z: number;
+  width_m: number;
+  depth_m: number;
+  area_m2: number;
+  is_open: boolean;
+}
+
+export interface ArchitecturalGeometry {
+  shelter_id: string;
+  shelter_name?: string;
+  shelter_type: string;
+  typology: 'community' | 'barrack' | 'transit' | 'residence' | 'custom' | string;
+  design_version: 'current' | 'optimized' | string;
+  fingerprint: string;
+  parameters: Record<string, number | string>;
+  envelope: {
+    length_m: number;
+    width_m: number;
+    height_m: number;
+    wall_thickness_m: number;
+    roof_thickness_m: number;
+    floor_thickness_m: number;
+    insulation_thickness_m: number;
+    total_wall_thickness_m: number;
+    roof_type: 'flat' | 'gable' | 'shed' | string;
+    roof_pitch_deg: number;
+    roof_ridge_height_m: number;
+    roof_overhang_m: number;
+    floor_area_m2: number;
+    net_indoor_area_m2: number;
+    volume_m3: number;
+    orientation_deg: number;
+    orientation_label: string;
+    north_arrow_rotation_deg: number;
+    gross_wall_area_m2: number;
+    total_window_area_m2: number;
+    wwr_percent: number;
+    is_semi_open: boolean;
+  };
+  walls: ArchitecturalWallSegment[];
+  doors: ArchitecturalDoor[];
+  windows: ArchitecturalWindow[];
+  rooms: ArchitecturalRoom[];
+  materials: {
+    wall_material_id: string;
+    roof_material_id: string;
+    insulation_id: string;
+    glazing_id: string;
+  };
+  components?: Array<Record<string, unknown>>;
+  annotations: {
+    north_arrow_rotation_deg: number;
+    front_facade_direction: string;
+    back_facade_direction: string;
+    left_facade_direction: string;
+    right_facade_direction: string;
+    unit: string;
+    scale_bar_m: number;
+  };
+  limitations: string[];
+}
+
+export interface ChangeRecord {
+  parameter: string;
+  category: string;
+  current_value: string;
+  recommended_value: string;
+  reason: string;
+  expected_effect: string;
+}
+
+export interface OptimizationPlanResponse {
+  optimization_run_id: string;
+  shelter_id: string;
+  initial_simulation_id?: string | null;
+  climate_dataset_id: string;
+  climate_dataset_hash: string;
+  climate_regime: string;
+  objective_name: string;
+  current_design: ShelterDesign;
+  optimized_design: ShelterDesign;
+  current_geometry: ArchitecturalGeometry;
+  optimized_geometry: ArchitecturalGeometry;
+  thickness_overrides: Record<string, number>;
+  change_records: ChangeRecord[];
+  architectural_reasoning: string[];
+  is_cold: boolean;
+}
+
 export interface ComparisonResponse {
   current_design: ShelterDesign;
   recommended_design: ShelterDesign;
@@ -406,7 +571,50 @@ export interface ComparisonResponse {
   recommended_result: SimulationResult;
   metrics: ComparisonMetric[];
   architectural_reasoning: string[];
+  optimization_method?: string;
+  optimization_run_id?: string | null;
+  climate_regime?: string | null;
+  objective_name?: string | null;
+  current_score?: number | null;
+  optimized_score?: number | null;
+  recommendation_status?: 'improved' | 'not_recommended' | 'neutral' | string;
+  change_records?: ChangeRecord[];
+  initial_simulation_id?: string | null;
+  optimized_simulation_id?: string | null;
+  initial_geometry?: ArchitecturalGeometry | Record<string, unknown> | null;
+  optimized_geometry?: ArchitecturalGeometry | Record<string, unknown> | null;
+  geometry_changes?: string[];
+  climate_dataset_id?: string | null;
+  climate_dataset_hash?: string | null;
+  limitations?: string[];
+  thickness_overrides?: Record<string, number>;
 }
+
+export interface ElmerGuiLaunchResponse {
+  launched: boolean;
+  pid?: number;
+  gui_path: string;
+  target_hint?: string | null;
+  files: Record<string, string | number | null>;
+  note: string;
+}
+
+export type WorkflowStageId =
+  | 'home'
+  | 'dashboard'
+  | 'workspace'
+  | 'login'
+  | 'design'
+  | 'climate'
+  | 'current-model'
+  | 'current-simulation'
+  | 'simulation'
+  | 'results'
+  | 'optimization'
+  | 'modified-model'
+  | 'optimized-simulation'
+  | 'comparison'
+  | 'report';
 
 export interface DesignReport {
   title: string;
@@ -442,6 +650,13 @@ export interface FloorPlanAnalysisResponse {
   confidence: number;
   message: string;
   annotations: DetectedAnnotation[];
+  extracted_layout?: {
+    source?: string;
+    rooms?: ArchitecturalRoom[];
+    partitions?: ArchitecturalWallSegment[];
+    doors?: ArchitecturalDoor[];
+    windows?: ArchitecturalWindow[];
+  } | null;
   preview_image: string;
   raw_preview_image: string;
   image_width: number;

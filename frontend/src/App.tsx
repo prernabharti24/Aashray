@@ -8,10 +8,21 @@ import { UserDashboardPage } from './components/workspace/UserDashboardPage';
 import { DesignPage } from './components/design/DesignPage';
 import { SimulationPage } from './components/simulation/SimulationPage';
 import { ResultsPage } from './components/results/ResultsPage';
+import { WorkflowStepper } from './components/workflow/WorkflowStepper';
+import {
+  ClimateAnalysisPage,
+  CurrentModelPage,
+  OptimizationPage,
+  ModifiedModelPage,
+  OptimizedSimulationPage,
+  FinalComparisonPage,
+  ReportStagePage,
+} from './components/workflow/WorkflowPages';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 import { ComparisonModal } from './components/comparison/ComparisonModal';
 import { ReportModal } from './components/report/ReportModal';
 import { LoginPage } from './components/auth/LoginPage';
+import { ProtectedRoute } from './components/auth/ProtectedRoute';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -107,16 +118,71 @@ export const AppContent: React.FC = () => {
   return (
     <div className="min-h-screen flex flex-col bg-cream text-[#1A2E2B] selection:bg-mint selection:text-forest">
       <Navbar />
+      <WorkflowStepper />
 
       <main className="flex-1">
-        <PageErrorBoundary resetKey={activePage} onResetToDesign={() => setActivePage('design')}>
+        <PageErrorBoundary resetKey={activePage} onResetToDesign={() => setActivePage('home')}>
           {activePage === 'home' && <HomePage />}
-          {activePage === 'dashboard' && <DashboardPage />}
-          {activePage === 'workspace' && <UserDashboardPage />}
-          {activePage === 'design' && <DesignPage />}
-          {activePage === 'simulation' && <SimulationPage />}
-          {activePage === 'results' && <ResultsPage />}
-          {/* {activePage === 'about' && <AboutPage />} */}
+          {activePage === 'dashboard' && (
+            <ProtectedRoute pageId="dashboard">
+              <DashboardPage />
+            </ProtectedRoute>
+          )}
+          {activePage === 'workspace' && (
+            <ProtectedRoute pageId="workspace">
+              <UserDashboardPage />
+            </ProtectedRoute>
+          )}
+          {activePage === 'design' && (
+            <ProtectedRoute pageId="design">
+              <DesignPage />
+            </ProtectedRoute>
+          )}
+          {activePage === 'climate' && (
+            <ProtectedRoute pageId="climate">
+              <ClimateAnalysisPage />
+            </ProtectedRoute>
+          )}
+          {activePage === 'current-model' && (
+            <ProtectedRoute pageId="current-model">
+              <CurrentModelPage />
+            </ProtectedRoute>
+          )}
+          {(activePage === 'simulation' || activePage === 'current-simulation') && (
+            <ProtectedRoute pageId={activePage}>
+              <SimulationPage />
+            </ProtectedRoute>
+          )}
+          {activePage === 'results' && (
+            <ProtectedRoute pageId="results">
+              <ResultsPage />
+            </ProtectedRoute>
+          )}
+          {activePage === 'optimization' && (
+            <ProtectedRoute pageId="optimization">
+              <OptimizationPage />
+            </ProtectedRoute>
+          )}
+          {activePage === 'modified-model' && (
+            <ProtectedRoute pageId="modified-model">
+              <ModifiedModelPage />
+            </ProtectedRoute>
+          )}
+          {activePage === 'optimized-simulation' && (
+            <ProtectedRoute pageId="optimized-simulation">
+              <OptimizedSimulationPage />
+            </ProtectedRoute>
+          )}
+          {activePage === 'comparison' && (
+            <ProtectedRoute pageId="comparison">
+              <FinalComparisonPage />
+            </ProtectedRoute>
+          )}
+          {activePage === 'report' && (
+            <ProtectedRoute pageId="report">
+              <ReportStagePage />
+            </ProtectedRoute>
+          )}
         </PageErrorBoundary>
       </main>
 

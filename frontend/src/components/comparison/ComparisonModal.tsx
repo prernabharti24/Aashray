@@ -18,7 +18,14 @@ export const ComparisonModal: React.FC = () => {
 
   if (!isComparisonOpen || !comparisonResult) return null;
 
-  const { current_design, recommended_design, current_result, recommended_result, metrics, architectural_reasoning } = comparisonResult;
+  const { current_design, recommended_design, current_result, recommended_result, metrics, architectural_reasoning, recommendation_status, current_score, optimized_score } = comparisonResult;
+  const isImproved = recommendation_status !== 'not_recommended' && recommendation_status !== 'neutral';
+  const badgeText =
+    recommendation_status === 'not_recommended'
+      ? 'Not Recommended (Worse Score)'
+      : recommendation_status === 'neutral'
+      ? 'Neutral Outcome'
+      : 'Recommended (Verified Improved)';
 
   const getWallName = (id: string) => materials.wall_materials.find(m => m.id === id)?.name || id;
   const getRoofName = (id: string) => materials.roof_materials.find(m => m.id === id)?.name || id;
@@ -73,20 +80,33 @@ export const ComparisonModal: React.FC = () => {
               </div>
 
               <div className="mt-3 pt-3 border-t border-[#E8E6DB] bg-white p-3 rounded-xl flex items-center justify-between text-xs">
-                <span className="text-gray-500">2 AM Night Temp:</span>
-                <span className="font-extrabold text-forest text-base">{current_result.temp_at_2am}°C</span>
+                <span className="text-gray-500">02:00 AM Night Temp:</span>
+                <span className="font-extrabold text-forest text-base">{current_result.temp_at_2am.toFixed(2)}°C</span>
               </div>
             </div>
 
-            {/* RECOMMENDED DESIGN */}
-            <div className="bg-mint/40 p-5 rounded-2xl border-2 border-[#A5D6A7] space-y-3 relative shadow-xs">
-              <div className="flex items-center justify-between border-b border-[#C8E6C9] pb-2">
-                <span className="text-xs uppercase font-bold text-forest tracking-wider">AASHRAY Optimized</span>
-                <span className="text-xs font-bold text-white bg-forest px-2.5 py-0.5 rounded-full flex items-center space-x-1">
+            {/* RECOMMENDED / MODIFIED DESIGN */}
+            <div className={`p-5 rounded-2xl border-2 space-y-3 relative shadow-xs ${
+              recommendation_status === 'not_recommended'
+                ? 'bg-red-50/70 border-red-300'
+                : 'bg-mint/40 border-[#A5D6A7]'
+            }`}>
+              <div className={`flex items-center justify-between border-b pb-2 ${
+                recommendation_status === 'not_recommended' ? 'border-red-200' : 'border-[#C8E6C9]'
+              }`}>
+                <span className="text-xs uppercase font-bold text-forest tracking-wider">AASHRAY Modified Candidate</span>
+                <span className={`text-xs font-bold text-white px-2.5 py-0.5 rounded-full flex items-center space-x-1 ${
+                  recommendation_status === 'not_recommended' ? 'bg-red-700' : recommendation_status === 'neutral' ? 'bg-amber-600' : 'bg-forest'
+                }`}>
                   <Sparkles className="w-3 h-3 text-solar" />
-                  <span>Recommended</span>
+                  <span>{badgeText}</span>
                 </span>
               </div>
+              {current_score !== undefined && optimized_score !== undefined && (
+                <div className="text-[11px] font-mono text-gray-700">
+                  Objective Score: <strong>{current_score}</strong> → <strong>{optimized_score}</strong>
+                </div>
+              )}
               
               <h3 className="font-bold text-forest text-base">
                 {recommended_design.name}
@@ -100,8 +120,8 @@ export const ComparisonModal: React.FC = () => {
               </div>
 
               <div className="mt-3 pt-3 border-t border-[#C8E6C9] bg-white p-3 rounded-xl flex items-center justify-between text-xs">
-                <span className="text-forest font-semibold">2 AM Night Temp:</span>
-                <span className="font-extrabold text-leaf text-base">{recommended_result.temp_at_2am}°C</span>
+                <span className="text-forest font-semibold">02:00 AM Night Temp:</span>
+                <span className={`font-extrabold text-base ${isImproved ? 'text-leaf' : 'text-red-700'}`}>{recommended_result.temp_at_2am.toFixed(2)}°C</span>
               </div>
             </div>
 

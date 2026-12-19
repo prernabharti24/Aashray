@@ -10,9 +10,12 @@ from sqlalchemy.orm import Session
 from .. import crud
 from ..database import SessionLocal
 from ..models import ShelterDesign
+import hashlib
+
 from .boundary_conditions import build_boundary_conditions
+from .geometry_model import build_shelter_geometry
 from .elmer_config import ElmerConfig, require_elmer_config
-from .elmer_service import run_elmer_solver
+from .elmer_service import ensure_elmer_gui_case_files, run_elmer_solver
 from .material_properties import resolve_shelter_materials
 from .mesh_generator import generate_shelter_3d_mesh
 from .result_parser import (
@@ -186,13 +189,25 @@ class ThermalSimulationService:
                         "simulation_id": sim_id,
                         "user_id": user_id or design.user_id,
                         "shelter_id": design.id,
+                        "design_version": req.design_version,
+                        "parent_simulation_id": req.parent_simulation_id,
                         "simulation_type": req.simulation_type,
                         "simulation_status": "running",
+                        "case_dir": sim_dir,
+                        "started_at": datetime.utcnow(),
                         "input_parameters": req.model_dump(exclude={"climate_override"}),
                     },
                 )
             else:
-                crud.update_thermal_simulation_record(db, sim_id, {"simulation_status": "running"})
+                crud.update_thermal_simulation_record(
+                    db,
+                    sim_id,
+                    {
+                        "simulation_status": "running",
+                        "case_dir": sim_dir,
+                        "started_at": datetime.utcnow(),
+                    },
+                )
 
         # 1. Load Climate & Materials
         if req.climate_override:
@@ -237,9 +252,22 @@ class ThermalSimulationService:
             insulation_thickness_m=d_insul,
             floor_thickness_m=resolved_mats.floor_layer.thickness_m,
             has_windows=has_windows,
+            window_width_m=design.window_width_m,
+            window_height_m=design.window_height_m,
+            window_count=design.window_count,
             mesh_name="shelter_mesh",
             config=cfg,
         )
+        geometry = build_shelter_geometry(
+            design=design,
+            wall_thickness_m=d_wall_struct,
+            roof_thickness_m=d_roof_struct,
+            floor_thickness_m=resolved_mats.floor_layer.thickness_m,
+            insulation_thickness_m=d_insul,
+            design_version=req.design_version,
+        )
+        with open(os.path.join(sim_dir, "geometry.json"), "w", encoding="utf-8") as gf:
+            json.dump(geometry, gf, indent=2)
 
         # 3. Build Boundary Conditions from Open-Meteo / EPW climate
         self._set_job_state(sim_id, design.id, req.simulation_type, "running", "Generating ElmerSolver .sif & boundary conditions")
@@ -274,6 +302,8 @@ class ThermalSimulationService:
             sif_filename="shelter.sif",
             results_dir="results",
         )
+        # Ensure case.sif and ELMERSOLVER_STARTINFO exist for ElmerGUI desktop inspection
+        ensure_elmer_gui_case_files(sim_dir, sif_source_name="shelter.sif")
 
         # 4. Execute ElmerSolver
         self._set_job_state(sim_id, design.id, req.simulation_type, "running", "Executing ElmerSolver (Heat Equation FEM)")
@@ -326,6 +356,7 @@ class ThermalSimulationService:
             vtu_surface_data=vtu_surface_data,
             surface_temps_3d=surface_temps_3d,
             mesh_info=mesh_info,
+            geometry=geometry,
             exec_res=exec_res,
             vtu_files=vtu_files,
             sim_dir=sim_dir,
@@ -336,18 +367,61 @@ class ThermalSimulationService:
         with open(result_json_path, "w", encoding="utf-8") as rf:
             json.dump(result.model_dump(), rf, indent=2)
 
+        metadata_payload = {
+            "simulation_id": sim_id,
+            "shelter_id": design.id,
+            "design_version": req.design_version,
+            "parent_simulation_id": req.parent_simulation_id,
+            "simulation_type": req.simulation_type,
+            "elmer_version": cfg.solver_version,
+            "solver_executable": cfg.solver_path,
+            "grid_executable": cfg.grid_path,
+            "gui_executable": cfg.gui_path,
+            "gui_available": cfg.gui_available,
+            "climate_dataset_id": climate.get("id"),
+            "climate_dataset_hash": result.weather_provenance.get("climate_dataset_hash"),
+            "geometry_fingerprint": geometry.get("fingerprint"),
+            "mesh_nodes": mesh_info.nodes,
+            "mesh_elements": mesh_info.elements,
+            "mesh_boundary_elements": mesh_info.boundary_elements,
+            "body_map": mesh_info.body_map,
+            "boundary_map": mesh_info.boundary_map,
+            "execution_time_sec": exec_res.duration_sec,
+            "vtu_files": vtu_files,
+            "executed_by": "CLI ElmerSolver",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with open(os.path.join(sim_dir, "simulation_metadata.json"), "w", encoding="utf-8") as mf:
+            json.dump(metadata_payload, mf, indent=2)
+
         if db is not None:
             crud.update_thermal_simulation_record(
                 db,
                 sim_id,
                 {
                     "simulation_status": "completed",
+                    "design_version": req.design_version,
+                    "parent_simulation_id": req.parent_simulation_id,
+                    "climate_dataset_id": climate.get("id"),
+                    "climate_dataset_hash": result.weather_provenance.get("climate_dataset_hash"),
+                    "geometry_fingerprint": geometry.get("fingerprint"),
+                    "elmer_version": cfg.solver_version,
+                    "mesh_info": {
+                        "nodes": mesh_info.nodes,
+                        "elements": mesh_info.elements,
+                        "boundary_elements": mesh_info.boundary_elements,
+                        "body_map": mesh_info.body_map,
+                        "boundary_map": mesh_info.boundary_map,
+                    },
+                    "case_dir": sim_dir,
+                    "metadata_json": metadata_payload,
                     "weather_conditions": {
                         "location_id": climate.get("id"),
                         "location_name": climate.get("name"),
                         "data_type": climate.get("data_type"),
                         "source_name": climate.get("source_name"),
                         "observation_period": climate.get("observation_period"),
+                        "climate_dataset_hash": result.weather_provenance.get("climate_dataset_hash"),
                     },
                     "material_configuration": {
                         "wall": [l.__dict__ for l in resolved_mats.wall_layers],
@@ -360,6 +434,12 @@ class ThermalSimulationService:
                     "completed_at": datetime.utcnow(),
                 },
             )
+            # Persist versioned geometry on the shelter record without overwriting original
+            try:
+                geom_col = "geometry_config" if req.design_version != "optimized" else "optimized_geometry_config"
+                crud.update_shelter(db, design.id, {geom_col: geometry})
+            except Exception:
+                pass
 
         self._set_job_state(sim_id, design.id, req.simulation_type, "completed", "Completed", result=result)
         return result
@@ -394,6 +474,7 @@ class ThermalSimulationService:
         vtu_surface_data: Dict[str, Any],
         surface_temps_3d: Dict[str, float],
         mesh_info: Any,
+        geometry: Dict[str, Any],
         exec_res: Any,
         vtu_files: List[str],
         sim_dir: str,
@@ -692,6 +773,27 @@ class ThermalSimulationService:
         )
 
         last_point = hourly_points[-1]
+        sample_step = max(1, len(last_vtu.temperatures) // 400)
+        nodal_samples = [
+            {
+                "x_m": round(last_vtu.points[i][0], 4),
+                "y_m": round(last_vtu.points[i][1], 4),
+                "z_m": round(last_vtu.points[i][2], 4),
+                "temperature_c": round(last_vtu.temperatures[i], 3),
+            }
+            for i in range(0, len(last_vtu.temperatures), sample_step)
+        ]
+        climate_blob = json.dumps(
+            {
+                "id": climate.get("id"),
+                "hourly_outdoor_temp": climate.get("hourly_outdoor_temp"),
+                "hourly_solar_irradiance": climate.get("hourly_solar_irradiance"),
+                "hourly_wind_speed": climate.get("hourly_wind_speed"),
+            },
+            sort_keys=True,
+            default=str,
+        )
+        climate_hash = hashlib.sha256(climate_blob.encode("utf-8")).hexdigest()[:16]
         nodal_range = {
             "min_c": round(min(last_vtu.temperatures), 2),
             "max_c": round(max(last_vtu.temperatures), 2),
@@ -706,6 +808,12 @@ class ThermalSimulationService:
             "simulation_type": req.simulation_type,
             "time_step_sec": req.time_step_sec if req.simulation_type == "transient" else None,
             "duration_hours": req.duration_hours if req.simulation_type == "transient" else None,
+            "initial_temp_c": round(
+                float(req.initial_temp_c)
+                if req.initial_temp_c is not None
+                else sum(bc_series.outdoor_temp_c[:24]) / 24.0 + 4.0,
+                2,
+            ),
             "total_timesteps": len(hourly_points),
             "start_time_sec": hourly_points[0].time_sec,
             "end_time_sec": last_point.time_sec,
@@ -715,12 +823,18 @@ class ThermalSimulationService:
             "nodal_snapshot_time_label": last_point.time_label,
             "nodal_snapshot_time_sec": last_point.time_sec,
             "flux_integration_method": "boundary_surface_integral_q_dot_n",
+            "indoor_temperature_method": "Elmer SaveScalars probe at the indoor-air monitoring node",
+            "outdoor_temperature_method": "Climate boundary series interpolated to each solver timestep",
+            "geometry_fingerprint": geometry.get("fingerprint"),
+            "climate_dataset_hash": climate_hash,
         }
 
         return ThermalSimulationResult(
             simulation_id=sim_id,
             shelter_id=design.id,
             shelter_name=design.name,
+            design_version=req.design_version,
+            parent_simulation_id=req.parent_simulation_id,
             simulation_type=req.simulation_type,
             engine_used="Elmer FEM Heat Equation Solver (HeatSolve)",
             status="completed",
@@ -743,6 +857,8 @@ class ThermalSimulationService:
             hourly_data=hourly_points,
             surface_temperatures_3d=surface_temps_3d,
             nodal_temperature_range_c=nodal_range,
+            nodal_temperature_samples=nodal_samples,
+            geometry=geometry,
             timestep_metadata=timestep_meta,
             weather_provenance={
                 "location_id": climate.get("id"),
@@ -754,6 +870,7 @@ class ThermalSimulationService:
                 "source_name": climate.get("source_name"),
                 "source_reference": climate.get("source_reference"),
                 "observation_period": climate.get("observation_period") or climate.get("design_day"),
+                "climate_dataset_hash": climate_hash,
             },
             solver_metadata=ElmerSolverMetadata(
                 solver_executable=cfg.solver_path or "ElmerSolver",
@@ -799,15 +916,15 @@ class ThermalSimulationService:
             engine_used=res.engine_used,
             is_reduced_order=False,
             transparency_disclaimer="Calculated via Elmer FEM HeatSolve finite element thermal simulation.",
-            mean_indoor_temp=round(res.mean_indoor_temp_c, 1),
-            min_indoor_temp=round(res.min_indoor_temp_c, 1),
-            max_indoor_temp=round(res.max_indoor_temp_c, 1),
-            temp_at_2am=round(res.indoor_temp_at_2am_c, 1),
-            outdoor_temp_at_2am=round(res.outdoor_temp_at_2am_c, 1),
+            mean_indoor_temp=round(res.mean_indoor_temp_c, 2),
+            min_indoor_temp=round(res.min_indoor_temp_c, 2),
+            max_indoor_temp=round(res.max_indoor_temp_c, 2),
+            temp_at_2am=round(res.indoor_temp_at_2am_c, 2),
+            outdoor_temp_at_2am=round(res.outdoor_temp_at_2am_c, 2),
             total_heat_loss_kwh=round(res.total_heat_loss_kwh, 2),
             peak_heat_loss_kw=round(res.peak_heat_loss_kw, 2),
             total_solar_gain_kwh=round(res.total_solar_gain_kwh, 2),
-            thermal_damping_ratio=round(res.thermal_damping_ratio, 2),
+            thermal_damping_ratio=round(res.thermal_damping_ratio, 3),
             thermal_lag_hours=round(res.thermal_lag_hours, 1),
             comfort_verdict=res.comfort_verdict,
             hourly_data=[
@@ -845,8 +962,15 @@ class ThermalSimulationService:
             weather_provenance=res.weather_provenance,
         )
 
-    def generate_elmer_recommendation(self, current_design: ShelterDesign, db: Optional[Session] = None):
-        from ..models import ComparisonMetric, ComparisonResponse
+    def generate_elmer_recommendation(
+        self,
+        current_design: ShelterDesign,
+        db: Optional[Session] = None,
+        initial_simulation_id: Optional[str] = None,
+        optimized_simulation_id: Optional[str] = None,
+    ):
+        from ..models import ChangeRecord, ComparisonMetric, ComparisonResponse
+        from .optimizer import build_optimization_plan, evaluate_optimization_outcome
 
         climate = (
             crud.get_climate_by_id(db, current_design.location_id)
@@ -856,67 +980,119 @@ class ThermalSimulationService:
         if climate is None:
             with SessionLocal() as s:
                 climate = crud.get_climate_by_id(s, current_design.location_id)
+        if not climate:
+            raise ValueError(
+                f"Climate dataset '{current_design.location_id}' is missing. Optimization will not invent weather."
+            )
 
-        cur_elmer = self.execute_simulation(
-            ThermalSimulationRunRequest(design=current_design, simulation_type="transient"),
-            db=db,
-        )
+        if db is not None:
+            materials_db = crud.get_materials_dict(db)
+        else:
+            with SessionLocal() as s:
+                materials_db = crud.get_materials_dict(s)
+
+        shared_climate = dict(climate)
+
+        # Reuse verified existing initial simulation when supplied (guarantees identical numbers across Results & Comparison!)
+        cur_elmer: Optional[ThermalSimulationResult] = None
+        if initial_simulation_id:
+            cur_elmer = self.get_job_result(initial_simulation_id, db=db)
+
+        if cur_elmer is None:
+            cur_elmer = self.execute_simulation(
+                ThermalSimulationRunRequest(
+                    design=current_design,
+                    simulation_type="transient",
+                    design_version="current",
+                    climate_override=shared_climate,
+                ),
+                db=db,
+            )
         cur_legacy = self.to_comparison_simulation_result(cur_elmer)
 
-        rec_dict = current_design.model_dump()
-        rec_dict["id"] = f"{current_design.id}_optimized"
-        rec_dict["name"] = f"AASHRAY Elmer-Optimized Design ({current_design.shelter_type})"
-
-        hourly_t = (climate or {}).get("hourly_outdoor_temp", [])
-        mean_out = (sum(hourly_t) / len(hourly_t)) if hourly_t else 10.0
-        min_out = min(hourly_t) if hourly_t else 0.0
-        is_cold = current_design.location_id in ["ladakh", "dras", "shillong"] or mean_out < 16.0 or min_out < 8.0
-
-        reasons = []
-        if is_cold:
-            if rec_dict["wall_material_id"] in ["red_brick", "concrete_block", "local_stone", "rcc_wall_m25"]:
-                rec_dict["wall_material_id"] = "adobe_mud"
-                reasons.append("Replaced high-conductivity masonry with 300mm Sun-Dried Adobe Mud brick to increase thermal capacitance and resistance.")
-            if rec_dict["roof_material_id"] in ["rcc_concrete", "rcc_m30_dense", "cgi_sheet"]:
-                rec_dict["roof_material_id"] = "mud_straw_timber"
-                reasons.append("Upgraded roof to Mud-Plastered Poplar Timber & Straw assembly to cut overhead conductive heat loss.")
-            if rec_dict["insulation_id"] == "none":
-                rec_dict["insulation_id"] = "xps_100" if current_design.location_id == "dras" else "straw_woodwool"
-                reasons.append("Added continuous thermal insulation lining to walls and roof to eliminate envelope thermal bridges.")
-            if rec_dict["glazing_id"] == "single_clear":
-                rec_dict["glazing_id"] = "double_low_e"
-                reasons.append("Upgraded fenestration to Double Glazed Low-E Argon IGU (U=1.6 W/m²K).")
-            rec_dict["orientation_deg"] = 180.0
-            reasons.append("Oriented main glazed facade due South (180°) for winter passive solar gain.")
-            rec_dict["advanced_settings"]["infiltration_rate_ach"] = 0.6
-        else:
-            rec_dict["wall_material_id"] = "rammed_earth"
-            reasons.append("Specified 350mm Stabilized Rammed Earth for high thermal mass phase lag.")
-            rec_dict["roof_material_id"] = "mud_straw_timber"
-            rec_dict["insulation_id"] = "straw_woodwool"
-            rec_dict["glazing_id"] = "double_low_e"
-            reasons.append("Added wood-wool insulation and Low-E glazing to curb midday solar heat gain.")
+        plan = build_optimization_plan(
+            design=current_design,
+            climate=shared_climate,
+            material_performance=cur_elmer.material_performance,
+            materials_db=materials_db,
+        )
+        rec_dict = plan["optimized_design"]
+        overrides = plan["thickness_overrides"]
+        reasons = plan["reasons"]
+        is_cold = plan["is_cold"]
+        regime = plan["climate_regime"]
+        change_records = [ChangeRecord(**c) for c in plan["change_records"]]
 
         rec_design = ShelterDesign(**rec_dict)
-        rec_elmer = self.execute_simulation(
-            ThermalSimulationRunRequest(design=rec_design, simulation_type="transient"),
-            db=None,
-        )
-        rec_legacy = self.to_comparison_simulation_result(rec_elmer)
+        if db is not None:
+            crud.create_shelter(db, rec_design)
 
-        temp_diff = round(rec_legacy.temp_at_2am - cur_legacy.temp_at_2am, 1)
+        rec_elmer: Optional[ThermalSimulationResult] = None
+        if optimized_simulation_id:
+            rec_elmer = self.get_job_result(optimized_simulation_id, db=db)
+
+        if rec_elmer is None:
+            base_init_t = cur_elmer.timestep_metadata.get("initial_temp_c")
+            rec_elmer = self.execute_simulation(
+                ThermalSimulationRunRequest(
+                    design=rec_design,
+                    simulation_type="transient",
+                    design_version="optimized",
+                    parent_simulation_id=cur_elmer.simulation_id,
+                    climate_override=shared_climate,
+                    initial_temp_c=float(base_init_t) if base_init_t is not None else None,
+                    duration_hours=int(cur_elmer.timestep_metadata.get("duration_hours") or 24),
+                    time_step_sec=int(cur_elmer.timestep_metadata.get("time_step_sec") or 3600),
+                    wall_thickness_m=overrides.get("wall_thickness_m"),
+                    roof_thickness_m=overrides.get("roof_thickness_m"),
+                    insulation_thickness_m=overrides.get("insulation_thickness_m"),
+                ),
+                db=db,
+            )
+        rec_legacy = self.to_comparison_simulation_result(rec_elmer)
+        if rec_elmer.simulation_id == cur_elmer.simulation_id:
+            raise RuntimeError("Optimized simulation cannot reuse the baseline simulation ID.")
+        if cur_elmer.geometry.get("fingerprint") == rec_elmer.geometry.get("fingerprint"):
+            raise RuntimeError(
+                "Optimization did not change the shelter geometry. The second Elmer run was not accepted."
+            )
+        if cur_elmer.weather_provenance.get("climate_dataset_hash") != rec_elmer.weather_provenance.get("climate_dataset_hash"):
+            raise RuntimeError("Initial and optimized simulations did not use the same climate dataset.")
+        cur_labels = [p.time_label for p in cur_legacy.hourly_data]
+        rec_labels = [p.time_label for p in rec_legacy.hourly_data]
+        if cur_labels != rec_labels:
+            raise RuntimeError(
+                "Initial and optimized simulations have mismatched timestamps or durations and cannot be compared."
+            )
+
+        outcome = evaluate_optimization_outcome(regime, cur_legacy, rec_legacy)
+        is_hot = regime == "hot_dry"
+
+        temp_diff = round(rec_legacy.temp_at_2am - cur_legacy.temp_at_2am, 2)
+        mean_diff = round(rec_legacy.mean_indoor_temp - cur_legacy.mean_indoor_temp, 2)
         loss_diff = round(rec_legacy.total_heat_loss_kwh - cur_legacy.total_heat_loss_kwh, 2)
         solar_diff = round(rec_legacy.total_solar_gain_kwh - cur_legacy.total_solar_gain_kwh, 2)
+        damp_cur = round(cur_legacy.thermal_damping_ratio * 100, 1)
+        damp_rec = round(rec_legacy.thermal_damping_ratio * 100, 1)
 
         metrics = [
             ComparisonMetric(
-                metric="Night-time Temp (2 AM)",
+                metric="Critical-Hour Temp (02:00 AM)",
                 unit="°C",
                 current_value=cur_legacy.temp_at_2am,
                 recommended_value=rec_legacy.temp_at_2am,
                 difference=temp_diff,
-                is_better=(temp_diff > 0 if is_cold else temp_diff < 0),
-                explanation="Elmer FEM calculated indoor air temperature at 02:00 AM.",
+                is_better=(temp_diff > 0 if is_cold else (temp_diff < 0 if is_hot else abs(rec_legacy.temp_at_2am - 22) < abs(cur_legacy.temp_at_2am - 22))),
+                explanation="Elmer FEM indoor-air probe temperature at 02:00 AM (identical source as Results page).",
+            ),
+            ComparisonMetric(
+                metric="Mean Indoor Temperature",
+                unit="°C",
+                current_value=cur_legacy.mean_indoor_temp,
+                recommended_value=rec_legacy.mean_indoor_temp,
+                difference=mean_diff,
+                is_better=(mean_diff > 0 if is_cold else (mean_diff < 0 if is_hot else abs(rec_legacy.mean_indoor_temp - 23) < abs(cur_legacy.mean_indoor_temp - 23))),
+                explanation="24-hour mean indoor-air probe temperature from ElmerSolver.",
             ),
             ComparisonMetric(
                 metric="Total 24h Heat Loss",
@@ -939,13 +1115,129 @@ class ThermalSimulationService:
             ComparisonMetric(
                 metric="Thermal Damping Ratio",
                 unit="%",
-                current_value=round(cur_legacy.thermal_damping_ratio * 100, 1),
-                recommended_value=round(rec_legacy.thermal_damping_ratio * 100, 1),
-                difference=round((rec_legacy.thermal_damping_ratio - cur_legacy.thermal_damping_ratio) * 100, 1),
-                is_better=(rec_legacy.thermal_damping_ratio >= cur_legacy.thermal_damping_ratio),
+                current_value=damp_cur,
+                recommended_value=damp_rec,
+                difference=round(damp_rec - damp_cur, 1),
+                is_better=(damp_rec >= damp_cur),
                 explanation="Attenuation of outdoor diurnal swings via FEM thermal mass.",
             ),
         ]
+
+        geometry_changes = [
+            f"Initial geometry fingerprint {cur_elmer.geometry.get('fingerprint')} → optimized {rec_elmer.geometry.get('fingerprint')}.",
+            (
+                f"Wall thickness {cur_elmer.geometry.get('parameters', {}).get('wall_thickness_m')} m → "
+                f"{rec_elmer.geometry.get('parameters', {}).get('wall_thickness_m')} m; "
+                f"windows {cur_elmer.geometry.get('parameters', {}).get('window_width_m')}×"
+                f"{cur_elmer.geometry.get('parameters', {}).get('window_height_m')} m → "
+                f"{rec_elmer.geometry.get('parameters', {}).get('window_width_m')}×"
+                f"{rec_elmer.geometry.get('parameters', {}).get('window_height_m')} m; "
+                f"orientation {cur_elmer.geometry.get('parameters', {}).get('orientation_deg')}° → "
+                f"{rec_elmer.geometry.get('parameters', {}).get('orientation_deg')}°."
+            ),
+        ]
+        if outcome["recommendation_status"] == "not_recommended":
+            reasons.append(
+                f"Objective check WARNING: modified design scored {outcome['optimized_score']} vs current {outcome['current_score']} "
+                f"({outcome['objective_name']}). It is NOT labeled Recommended."
+            )
+        else:
+            reasons.append(
+                f"Objective check: {outcome['objective_name']} changed from {outcome['current_score']} to {outcome['optimized_score']} "
+                f"(Δ {outcome['score_delta']:+.2f})."
+            )
+
+        limitations = list(cur_elmer.geometry.get("limitations") or [])
+        limitations.append(
+            "Indoor air temperature is the Elmer probe in the indoor-air body, not the mean of every node and not a surface temperature."
+        )
+
+        opt_run_id = f"opt_{uuid.uuid4().hex[:12]}"
+        resolved_climate_hash = (
+            cur_elmer.weather_provenance.get("climate_dataset_hash")
+            or rec_elmer.weather_provenance.get("climate_dataset_hash")
+            or _hash_climate(shared_climate)
+        )
+        if db is not None:
+            initial_saved = current_design.model_copy(deep=True)
+            initial_saved.redesigned_config = {
+                "role": "initial",
+                "geometry": cur_elmer.geometry,
+                "simulation_id": cur_elmer.simulation_id,
+                "climate_dataset_hash": resolved_climate_hash,
+            }
+            crud.create_shelter(db, initial_saved)
+            crud.update_shelter(db, current_design.id, {
+                "geometry_config": cur_elmer.geometry,
+                "optimized_geometry_config": rec_elmer.geometry,
+            })
+            rec_design.redesigned_config = {
+                "role": "optimized",
+                "geometry": rec_elmer.geometry,
+                "simulation_id": rec_elmer.simulation_id,
+                "climate_dataset_hash": resolved_climate_hash,
+                "optimization_method": "weighted_rule",
+                "recommendation_status": outcome["recommendation_status"],
+            }
+            crud.create_shelter(db, rec_design)
+            # Lifecycle: pending -> running -> completed (or failed on error)
+            crud.save_optimization_run(db, {
+                "id": opt_run_id,
+                "shelter_id": current_design.id,
+                "user_id": current_design.user_id,
+                "status": "running",
+                "engine": "elmer_fem",
+                "progress_stage": "Comparing baseline and optimized Elmer FEM runs",
+                "initial_simulation_id": cur_elmer.simulation_id,
+                "optimized_simulation_id": rec_elmer.simulation_id,
+                "climate_dataset_id": str(shared_climate.get("id") or current_design.location_id),
+                "climate_dataset_hash": resolved_climate_hash,
+                "climate_regime": regime,
+                "objective_name": outcome["objective_name"],
+                "recommendation_status": "pending",
+            })
+            try:
+                crud.save_optimization_run(db, {
+                    "id": opt_run_id,
+                    "shelter_id": current_design.id,
+                    "user_id": current_design.user_id,
+                    "status": "completed",
+                    "engine": "elmer_fem",
+                    "progress_stage": "Verified comparison completed",
+                    "completed_at": datetime.utcnow(),
+                    "initial_simulation_id": cur_elmer.simulation_id,
+                    "optimized_simulation_id": rec_elmer.simulation_id,
+                    "climate_dataset_id": str(shared_climate.get("id") or current_design.location_id),
+                    "climate_dataset_hash": resolved_climate_hash,
+                    "climate_regime": regime,
+                    "objective_name": outcome["objective_name"],
+                    "current_score": outcome["current_score"],
+                    "optimized_score": outcome["optimized_score"],
+                    "recommendation_status": outcome["recommendation_status"],
+                    "changes_json": [c.model_dump() for c in change_records],
+                    "reasoning_json": reasons,
+                    "current_design_json": current_design.model_dump(),
+                    "optimized_design_json": rec_design.model_dump(),
+                    "current_geometry_json": cur_elmer.geometry,
+                    "optimized_geometry_json": rec_elmer.geometry,
+                    "thickness_overrides_json": overrides,
+                })
+            except Exception as save_exc:
+                crud.save_optimization_run(db, {
+                    "id": opt_run_id,
+                    "shelter_id": current_design.id,
+                    "user_id": current_design.user_id,
+                    "status": "failed",
+                    "engine": "elmer_fem",
+                    "progress_stage": "Failed to persist verified comparison",
+                    "error_message": str(save_exc),
+                    "completed_at": datetime.utcnow(),
+                    "initial_simulation_id": cur_elmer.simulation_id,
+                    "optimized_simulation_id": rec_elmer.simulation_id,
+                    "climate_dataset_id": str(shared_climate.get("id") or current_design.location_id),
+                    "climate_dataset_hash": resolved_climate_hash,
+                })
+                raise
 
         return ComparisonResponse(
             current_design=current_design,
@@ -954,6 +1246,23 @@ class ThermalSimulationService:
             recommended_result=rec_legacy,
             metrics=metrics,
             architectural_reasoning=reasons,
+            optimization_method="weighted_rule",
+            optimization_run_id=opt_run_id,
+            climate_regime=regime,
+            objective_name=outcome["objective_name"],
+            current_score=outcome["current_score"],
+            optimized_score=outcome["optimized_score"],
+            recommendation_status=outcome["recommendation_status"],
+            change_records=change_records,
+            initial_simulation_id=cur_elmer.simulation_id,
+            optimized_simulation_id=rec_elmer.simulation_id,
+            initial_geometry=cur_elmer.geometry,
+            optimized_geometry=rec_elmer.geometry,
+            geometry_changes=geometry_changes,
+            climate_dataset_id=str(shared_climate.get("id") or current_design.location_id),
+            climate_dataset_hash=resolved_climate_hash,
+            limitations=limitations,
+            thickness_overrides=overrides,
         )
 
     def generate_elmer_report(self, design: ShelterDesign, db: Optional[Session] = None):
@@ -988,7 +1297,10 @@ class ThermalSimulationService:
                 "Verified construction material thermal conductivities, densities, and specific heat capacities from AASHRAY engineering database.",
             ],
             limitations=[
-                "Simplified rectangular 3D shelter geometry with lumped window/infiltration patch representation on primary facade.",
-                "Internal air modeled as well-mixed conductive/capacitive cavity without full Navier-Stokes CFD buoyancy stratification.",
+                "Simplified rectangular 3D shelter geometry with the window schedule aggregated into one front-facade glazing patch.",
+                "The door is stored in the geometry record and is not a separate conducting body.",
+                "Indoor air is a conducting finite-element cavity with an elevated effective conductivity so the zone can equilibrate. That value is not the molecular conductivity of air, and buoyancy is not solved with Navier-Stokes.",
+                "Solar gain on glazing is applied from the climate irradiance series; it is not a radiosity radiation solve.",
+                "Optimization uses weighted engineering rules. No trained machine-learning model is loaded.",
             ],
         )

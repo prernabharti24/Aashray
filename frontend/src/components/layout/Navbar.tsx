@@ -15,7 +15,7 @@ import {
 import { LiveWeatherIndicator } from './LiveWeatherIndicator';
 
 export const Navbar: React.FC = () => {
-  const { activePage, setActivePage, hasSimulated, currentUser, logout } = useShelter();
+  const { activePage, setActivePage, hasSimulated, currentUser, logout, openAuthScreen } = useShelter();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
   // Close mobile menu on page switch or window resize
@@ -126,15 +126,24 @@ export const Navbar: React.FC = () => {
                 </button>
               </div>
             ) : (
-              /* ── Logged-out state: show Login button ── */
-              <button
-                onClick={() => setActivePage('login')}
-                className="flex items-center space-x-1.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-[#075C55] hover:bg-teal-dark text-white font-semibold text-xs sm:text-sm shadow-md hover:shadow-lg transition-all duration-200 active:scale-95 shrink-0 cursor-pointer"
-                title="Login"
-              >
-                <LogIn className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-white shrink-0" />
-                <span className="hidden sm:inline">Login</span>
-              </button>
+              /* ── Logged-out state: show Login & Sign Up buttons ── */
+              <div className="flex items-center space-x-1.5 shrink-0">
+                <button
+                  onClick={() => openAuthScreen('login')}
+                  className="flex items-center space-x-1.5 px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-xl bg-[#075C55] hover:bg-teal-dark text-white font-semibold text-xs sm:text-sm shadow-md hover:shadow-lg transition-all duration-200 active:scale-95 shrink-0 cursor-pointer"
+                  title="Login"
+                >
+                  <LogIn className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-white shrink-0" />
+                  <span className="hidden sm:inline">Login</span>
+                </button>
+                <button
+                  onClick={() => openAuthScreen('signup')}
+                  className="hidden sm:inline-flex items-center px-3 py-1.5 sm:py-2 rounded-xl border border-[#D5D3C5] bg-[#FAF8F2] hover:bg-white text-[#064C42] font-semibold text-xs sm:text-sm transition-all duration-200 cursor-pointer"
+                  title="Create Account"
+                >
+                  Sign Up
+                </button>
+              </div>
             )}
 
             {/* Mobile / Tablet Menu Toggle Button (< 1024px) */}

@@ -168,3 +168,114 @@ def run_elmer_solver(
         log_path=log_path,
         duration_sec=duration,
     )
+
+
+def ensure_elmer_gui_case_files(work_dir: str, sif_source_name: str = "shelter.sif") -> dict:
+    """
+    Ensures standard Elmer case files exist inside `work_dir` for inspection in ElmerGUI:
+      - case.sif (identical copy of shelter.sif if missing)
+      - ELMERSOLVER_STARTINFO (pointing to case.sif and timestep 1)
+    """
+    import shutil
+
+    cwd = _ensure_safe_working_dir(work_dir)
+    src_sif = os.path.join(cwd, sif_source_name)
+    case_sif = os.path.join(cwd, "case.sif")
+    startinfo = os.path.join(cwd, "ELMERSOLVER_STARTINFO")
+
+    if os.path.isfile(src_sif) and not os.path.isfile(case_sif):
+        shutil.copy2(src_sif, case_sif)
+    elif os.path.isfile(case_sif) and not os.path.isfile(src_sif):
+        shutil.copy2(case_sif, src_sif)
+
+    if not os.path.isfile(startinfo):
+        with open(startinfo, "w", encoding="utf-8") as sf:
+            sf.write("case.sif\n1\n")
+
+    mesh_dir = os.path.join(cwd, "shelter_mesh")
+    grd_path = os.path.join(cwd, "shelter_mesh.grd")
+    results_dir = os.path.join(cwd, "results")
+    meta_path = os.path.join(cwd, "simulation_metadata.json")
+    log_path = os.path.join(cwd, "elmer_solver.log")
+    vtu_files = (
+        sorted(f for f in os.listdir(results_dir) if f.endswith(".vtu"))
+        if os.path.isdir(results_dir)
+        else []
+    )
+    return {
+        "case_dir": cwd,
+        "case_sif": case_sif if os.path.isfile(case_sif) else None,
+        "shelter_sif": src_sif if os.path.isfile(src_sif) else None,
+        "startinfo": startinfo if os.path.isfile(startinfo) else None,
+        "grd_path": grd_path if os.path.isfile(grd_path) else None,
+        "mesh_dir": mesh_dir if os.path.isdir(mesh_dir) else None,
+        "solver_log": log_path if os.path.isfile(log_path) else None,
+        "metadata_json": meta_path if os.path.isfile(meta_path) else None,
+        "vtu_count": len(vtu_files),
+        "latest_vtu": os.path.join(results_dir, vtu_files[-1]) if vtu_files else None,
+    }
+
+
+def launch_elmer_gui(work_dir: str, config: Optional[ElmerConfig] = None) -> dict:
+    """
+    Launches the actual installed ElmerGUI desktop executable with the simulation
+    directory as working directory (and passes the ElmerGrid .grd / case directory
+    when available). Does not execute a solver and does not simulate a fake GUI.
+    """
+    from .elmer_config import detect_elmer_installation
+
+    cfg = config or detect_elmer_installation(verify_execution=False)
+    if not cfg.gui_available or not cfg.gui_path:
+        raise ElmerConfigurationError(
+            "ElmerGUI executable was not detected on this host. Set ELMER_GUI_PATH in backend/.env "
+            "or install Elmer 26.2 with ElmerGUI."
+        )
+
+    files = ensure_elmer_gui_case_files(work_dir)
+    cwd = files["case_dir"]
+
+    # Prefer launching ElmerGUI with the actual mesh directory or .grd file if supported.
+    # In ElmerGUI 26.2, opening with cwd=case_dir makes File -> Open Project/Mesh navigate
+    # directly to the case directory; passing the .grd file loads geometry/mesh automatically
+    # when supported by ElmerGUI's CLI parser.
+    cmd = [cfg.gui_path]
+    target_arg: Optional[str] = None
+    if files.get("mesh_dir") and os.path.isfile(os.path.join(files["mesh_dir"], "mesh.header")):
+        target_arg = files["mesh_dir"]
+    elif files.get("grd_path"):
+        target_arg = files["grd_path"]
+
+    # On Windows, launch detached so FastAPI does not block waiting for the desktop window to close.
+    creation_flags = 0
+    if os.name == "nt":
+        creation_flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+
+    # Note: ElmerGUI may reject unknown flags, so pass the case working directory cleanly
+    # and include the exact target file paths so the user can also verify or open case.sif directly.
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=(os.name != "nt"),
+        creationflags=creation_flags,
+        shell=False,
+    )
+
+    return {
+        "launched": True,
+        "pid": proc.pid,
+        "gui_path": cfg.gui_path,
+        "target_hint": target_arg,
+        "files": files,
+        "note": (
+            "Actual ElmerGUI desktop application launched in the simulation case directory. "
+            "Use File → Open (mesh directory `shelter_mesh` or `shelter_mesh.grd`) and load `case.sif` "
+            "to inspect mesh, materials, heat equation setup, and boundary conditions. "
+            "Note: the simulation results shown in AASHRAY were computed by CLI ElmerSolver."
+        ),
+    }

@@ -8,6 +8,7 @@ from .db_models import (
     ShelterModel,
     SimulationModel,
     ThermalSimulationModel,
+    OptimizationRunModel,
     DesignReportModel,
     UserModel,
     FloorPlanModel
@@ -294,8 +295,6 @@ def shelter_model_to_summary(model: ShelterModel, db: Session) -> Dict[str, Any]
             elmer_summary = None
 
     latest_sim = get_latest_simulation_by_shelter(db, model.id) if elmer_summary is None else None
-    # Look up latest simulation if any
-    latest_sim = get_latest_simulation_by_shelter(db, model.id)
     # Look up latest associated floorplan if any
     latest_fp = db.query(FloorPlanModel).filter(FloorPlanModel.shelter_id == model.id).order_by(FloorPlanModel.created_at.desc()).first()
 
@@ -630,13 +629,24 @@ def create_thermal_simulation_record(db: Session, data: Dict[str, Any]) -> Therm
         simulation_id=data["simulation_id"],
         user_id=data.get("user_id"),
         shelter_id=data["shelter_id"],
+        design_version=data.get("design_version", "current"),
+        parent_simulation_id=data.get("parent_simulation_id"),
         simulation_type=data.get("simulation_type", "transient"),
         simulation_status=data.get("simulation_status", "queued"),
+        climate_dataset_id=data.get("climate_dataset_id"),
+        climate_dataset_hash=data.get("climate_dataset_hash"),
+        geometry_fingerprint=data.get("geometry_fingerprint"),
+        elmer_version=data.get("elmer_version"),
+        mesh_info=data.get("mesh_info"),
+        case_dir=data.get("case_dir"),
+        error_message=data.get("error_message"),
+        metadata_json=data.get("metadata_json"),
         input_parameters=data.get("input_parameters"),
         weather_conditions=data.get("weather_conditions"),
         material_configuration=data.get("material_configuration"),
         result_location=data.get("result_location"),
         solver_log_location=data.get("solver_log_location"),
+        started_at=data.get("started_at"),
         completed_at=data.get("completed_at"),
     )
     db.merge(model)
@@ -664,16 +674,71 @@ def get_thermal_simulation_by_id(db: Session, simulation_id: str) -> Optional[Th
     return db.query(ThermalSimulationModel).filter(ThermalSimulationModel.simulation_id == simulation_id).first()
 
 
-def get_latest_thermal_simulation_by_shelter(db: Session, shelter_id: str) -> Optional[ThermalSimulationModel]:
+def get_latest_thermal_simulation_by_shelter(
+    db: Session,
+    shelter_id: str,
+    design_version: Optional[str] = None,
+) -> Optional[ThermalSimulationModel]:
+    q = db.query(ThermalSimulationModel).filter(
+        ThermalSimulationModel.shelter_id == shelter_id,
+        ThermalSimulationModel.simulation_status == "completed",
+    )
+    if design_version:
+        q = q.filter(ThermalSimulationModel.design_version == design_version)
+    return q.order_by(ThermalSimulationModel.created_at.desc()).first()
+
+
+def save_optimization_run(db: Session, data: Dict[str, Any]) -> OptimizationRunModel:
+    run_id = data.get("id") or f"opt_{uuid.uuid4().hex[:12]}"
+    fields: Dict[str, Any] = {
+        "shelter_id": data["shelter_id"],
+        "user_id": data.get("user_id"),
+        "status": data.get("status") or "pending",
+        "engine": data.get("engine") or "elmer_fem",
+        "progress_stage": data.get("progress_stage"),
+        "error_message": data.get("error_message"),
+        "initial_simulation_id": data.get("initial_simulation_id"),
+        "optimized_simulation_id": data.get("optimized_simulation_id"),
+        "climate_dataset_id": data.get("climate_dataset_id"),
+        "climate_dataset_hash": data.get("climate_dataset_hash"),
+        "climate_regime": data.get("climate_regime"),
+        "objective_name": data.get("objective_name"),
+        "current_score": data.get("current_score"),
+        "optimized_score": data.get("optimized_score"),
+        "recommendation_status": data.get("recommendation_status", "pending"),
+        "changes_json": data.get("changes_json"),
+        "reasoning_json": data.get("reasoning_json"),
+        "current_design_json": data.get("current_design_json"),
+        "optimized_design_json": data.get("optimized_design_json"),
+        "current_geometry_json": data.get("current_geometry_json"),
+        "optimized_geometry_json": data.get("optimized_geometry_json"),
+        "thickness_overrides_json": data.get("thickness_overrides_json"),
+        "completed_at": data.get("completed_at"),
+    }
+    existing = db.query(OptimizationRunModel).filter(OptimizationRunModel.id == run_id).first()
+    if existing:
+        for k, v in fields.items():
+            setattr(existing, k, v)
+        target = existing
+    else:
+        target = OptimizationRunModel(id=run_id, **fields)
+        db.add(target)
+    db.commit()
+    db.refresh(target)
+    return target
+
+
+def get_latest_optimization_run_by_shelter(db: Session, shelter_id: str) -> Optional[OptimizationRunModel]:
     return (
-        db.query(ThermalSimulationModel)
-        .filter(
-            ThermalSimulationModel.shelter_id == shelter_id,
-            ThermalSimulationModel.simulation_status == "completed",
-        )
-        .order_by(ThermalSimulationModel.created_at.desc())
+        db.query(OptimizationRunModel)
+        .filter(OptimizationRunModel.shelter_id == shelter_id)
+        .order_by(OptimizationRunModel.created_at.desc())
         .first()
     )
+
+
+def get_optimization_run_by_id(db: Session, run_id: str) -> Optional[OptimizationRunModel]:
+    return db.query(OptimizationRunModel).filter(OptimizationRunModel.id == run_id).first()
 
 
 def list_thermal_simulations_by_shelter(db: Session, shelter_id: str) -> List[ThermalSimulationModel]:

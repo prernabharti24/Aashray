@@ -533,8 +533,12 @@ const SignupForm: React.FC<SignupFormProps> = ({ onSwitchToLogin }) => {
 // ─── Main LoginPage ───────────────────────────────────────────────────────────
 
 export const LoginPage: React.FC = () => {
-  const { setActivePage } = useShelter();
-  const [activeTab, setActiveTab] = useState<TabType>('login');
+  const { setActivePage, authInitialTab } = useShelter();
+  const [activeTab, setActiveTab] = useState<TabType>(authInitialTab);
+
+  React.useEffect(() => {
+    setActiveTab(authInitialTab);
+  }, [authInitialTab]);
 
   return (
     /*

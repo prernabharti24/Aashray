@@ -1,6 +1,7 @@
 import React from 'react';
 import { useShelter } from '../../context/ShelterContext';
-import { X, Printer, FileText } from 'lucide-react';
+import { X, Printer, FileText, Download } from 'lucide-react';
+import { downloadElmerPdf } from '../../services/api';
 
 export const ReportModal: React.FC = () => {
   const {
@@ -9,6 +10,10 @@ export const ReportModal: React.FC = () => {
     currentDesign,
     simulationResult,
     thermalResult,
+    optimizedThermalResult,
+    currentGeometry,
+    optimizedGeometry,
+    comparisonResult,
     climates,
     materials
   } = useShelter();
@@ -25,6 +30,22 @@ export const ReportModal: React.FC = () => {
     window.print();
   };
 
+  const handlePdf = async () => {
+    const activeClimate = climates.find(c => c.id === currentDesign.location_id);
+    await downloadElmerPdf({
+      design: currentDesign,
+      climate_info: activeClimate || {},
+      simulation_result: simulationResult,
+      comparison: comparisonResult,
+      nodal_samples: thermalResult?.nodal_temperature_samples || [],
+      current_geometry: currentGeometry || thermalResult?.geometry,
+      optimized_geometry: optimizedGeometry || optimizedThermalResult?.geometry,
+      current_thermal_result: thermalResult,
+      optimized_thermal_result: optimizedThermalResult,
+      materials_db: materials,
+    });
+  };
+
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="relative bg-white w-full max-w-4xl rounded-3xl shadow-2xl border border-[#E0DED3] overflow-hidden animate-in fade-in zoom-in-95 duration-200">
@@ -37,6 +58,13 @@ export const ReportModal: React.FC = () => {
           </div>
 
           <div className="flex items-center space-x-2">
+            <button
+              onClick={() => { handlePdf().catch(err => alert(err instanceof Error ? err.message : 'PDF failed')); }}
+              className="px-4 py-2 rounded-xl bg-solar text-forest hover:bg-white font-bold text-xs shadow-xs flex items-center space-x-1.5 transition-colors"
+            >
+              <Download className="w-4 h-4" />
+              <span>Download Elmer PDF</span>
+            </button>
             <button
               onClick={handlePrint}
               className="px-4 py-2 rounded-xl bg-white text-forest hover:bg-mint font-bold text-xs shadow-xs flex items-center space-x-1.5 transition-colors"

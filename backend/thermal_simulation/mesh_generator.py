@@ -134,6 +134,34 @@ def generate_multilayer_wall_mesh(
     )
 
 
+def _front_window_bounds(
+    length_m: float,
+    floor_top_m: float,
+    air_top_m: float,
+    window_width_m: float,
+    window_height_m: float,
+    window_count: int,
+    has_windows: bool,
+) -> Tuple[float, float, float, float]:
+    """Places the front glazing patch from the requested window schedule."""
+    cavity_h = max(0.4, air_top_m - floor_top_m)
+    if not has_windows:
+        return (
+            length_m * 0.40,
+            length_m * 0.60,
+            floor_top_m + cavity_h * 0.30,
+            floor_top_m + cavity_h * 0.70,
+        )
+    count = max(1, int(window_count))
+    total_w = min(max(0.35, float(window_width_m) * count), length_m * 0.72)
+    win_h = min(max(0.35, float(window_height_m)), cavity_h * 0.72)
+    x0 = max(0.0, (length_m - total_w) / 2.0)
+    y0 = floor_top_m + min(0.90, max(0.15, (cavity_h - win_h) * 0.45))
+    if y0 + win_h > air_top_m - 0.05:
+        y0 = max(floor_top_m, air_top_m - 0.05 - win_h)
+    return (x0, x0 + total_w, y0, y0 + win_h)
+
+
 def generate_shelter_3d_mesh(
     work_dir: str,
     length_m: float,
@@ -144,6 +172,9 @@ def generate_shelter_3d_mesh(
     insulation_thickness_m: float = 0.0,
     floor_thickness_m: float = 0.15,
     has_windows: bool = True,
+    window_width_m: float = 1.2,
+    window_height_m: float = 1.0,
+    window_count: int = 1,
     mesh_name: str = "shelter_3d_mesh",
     config: Optional[ElmerConfig] = None,
 ) -> GeneratedMeshInfo:
@@ -242,6 +273,9 @@ def generate_shelter_3d_mesh(
 
     # Assign exact 3D bodies (Walls, Roof, Insulation, Floor, Window, Indoor Air)
     # and tag exterior boundary faces 1..7 deterministically by coordinates
+    win_x0, win_x1, win_y0, win_y1 = _front_window_bounds(
+        L, d_f, y_air_top, window_width_m, window_height_m, window_count, has_windows
+    )
     window_mesh_area = _tag_shelter_3d_boundaries_and_windows(
         mesh_dir=mesh_dir,
         L=L,
@@ -253,6 +287,10 @@ def generate_shelter_3d_mesh(
         y_roof_top=y_roof_top,
         has_insul=has_insul,
         has_windows=has_windows,
+        win_x_min=win_x0,
+        win_x_max=win_x1,
+        win_y_min=win_y0,
+        win_y_max=win_y1,
     )
 
     nodes, elems, b_elems = _read_mesh_header(mesh_dir)
@@ -308,6 +346,10 @@ def _tag_shelter_3d_boundaries_and_windows(
     y_roof_top: float,
     has_insul: bool,
     has_windows: bool,
+    win_x_min: float,
+    win_x_max: float,
+    win_y_min: float,
+    win_y_max: float,
 ) -> float:
     """
     Reads mesh.nodes, mesh.elements, and mesh.boundary produced by ElmerGrid,
@@ -328,10 +370,6 @@ def _tag_shelter_3d_boundaries_and_windows(
                 coords[nid] = (float(parts[2]), float(parts[3]), float(parts[4]))
 
     d_wall_total = d_w + d_i
-    win_x_min = L * 0.25
-    win_x_max = L * 0.75
-    win_y_min = d_f + (y_air_top - d_f) * 0.25
-    win_y_max = d_f + (y_air_top - d_f) * 0.80
 
     updated_elems: List[str] = []
     with open(elems_path, "r", encoding="utf-8") as f:
