@@ -11,7 +11,10 @@ import type {
   CreateProjectInput,
   ThermalSimulationResult,
   ThermalSimulationStatus,
-  ElmerHealthStatus
+  ElmerHealthStatus,
+  ArchitecturalGeometry,
+  OptimizationPlanResponse,
+  ElmerGuiLaunchResponse
 } from '../types';
 
 const API_BASE = 'http://localhost:8000/api';
@@ -393,6 +396,8 @@ export async function checkElmerHealthApi(): Promise<ElmerHealthStatus> {
 export async function runThermalSimulationApi(params: {
   design: ShelterDesign;
   simulationType: 'steady_state' | 'transient';
+  designVersion?: 'current' | 'optimized';
+  parentSimulationId?: string;
   wallThicknessM?: number;
   roofThicknessM?: number;
   insulationThicknessM?: number;
@@ -401,13 +406,15 @@ export async function runThermalSimulationApi(params: {
   activeClimate?: Climate;
   runInBackground?: boolean;
 }): Promise<ThermalSimulationResult | { simulation_id: string; status: string }> {
-  const { design, simulationType, wallThicknessM, roofThicknessM, insulationThicknessM, initialTempC, steadyStateHour, activeClimate, runInBackground } = params;
+  const { design, simulationType, designVersion, parentSimulationId, wallThicknessM, roofThicknessM, insulationThicknessM, initialTempC, steadyStateHour, activeClimate, runInBackground } = params;
   const res = await fetch(`${API_BASE}/thermal-simulation/run`, {
     method: 'POST',
     headers: getAuthHeaders(),
     body: JSON.stringify({
       design,
       simulation_type: simulationType,
+      design_version: designVersion || 'current',
+      parent_simulation_id: parentSimulationId,
       wall_thickness_m: wallThicknessM,
       roof_thickness_m: roofThicknessM,
       insulation_thickness_m: insulationThicknessM,
@@ -432,7 +439,9 @@ export async function runThermalSimulationApi(params: {
 }
 
 export async function getThermalSimulationStatusApi(simulationId: string): Promise<ThermalSimulationStatus> {
-  const res = await fetch(`${API_BASE}/thermal-simulation/${encodeURIComponent(simulationId)}/status`);
+  const res = await fetch(`${API_BASE}/thermal-simulation/${encodeURIComponent(simulationId)}/status`, {
+    headers: getAuthHeaders(),
+  });
   if (!res.ok) {
     throw new Error(`Failed to fetch Elmer simulation status (${res.status})`);
   }
@@ -440,7 +449,9 @@ export async function getThermalSimulationStatusApi(simulationId: string): Promi
 }
 
 export async function getThermalSimulationResultsApi(simulationId: string): Promise<ThermalSimulationResult> {
-  const res = await fetch(`${API_BASE}/thermal-simulation/${encodeURIComponent(simulationId)}/results`);
+  const res = await fetch(`${API_BASE}/thermal-simulation/${encodeURIComponent(simulationId)}/results`, {
+    headers: getAuthHeaders(),
+  });
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
     throw new Error(errBody?.detail || `Failed to fetch Elmer simulation results (${res.status})`);
@@ -455,10 +466,14 @@ export function getThermalSimulationDownloadUrl(
   return `${API_BASE}/thermal-simulation/${encodeURIComponent(simulationId)}/download?artifact=${artifact}`;
 }
 
-export async function fetchRecommendationApi(design: ShelterDesign): Promise<ComparisonResponse> {
-  const res = await fetch(`${API_BASE}/recommend`, {
+export async function fetchRecommendationApi(
+  design: ShelterDesign,
+  initialSimulationId?: string
+): Promise<ComparisonResponse> {
+  const qs = initialSimulationId ? `?initial_simulation_id=${encodeURIComponent(initialSimulationId)}` : '';
+  const res = await fetch(`${API_BASE}/recommend${qs}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders(),
     body: JSON.stringify(design)
   });
   if (!res.ok) {
@@ -468,6 +483,222 @@ export async function fetchRecommendationApi(design: ShelterDesign): Promise<Com
     throw new Error(msg);
   }
   return res.json();
+}
+
+export async function generateArchitectureApi(params: {
+  design: ShelterDesign;
+  designVersion?: 'current' | 'optimized';
+  wallThicknessM?: number;
+  roofThicknessM?: number;
+  insulationThicknessM?: number;
+}): Promise<ArchitecturalGeometry> {
+  const res = await fetch(`${API_BASE}/architecture/generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      design: params.design,
+      design_version: params.designVersion || 'current',
+      wall_thickness_m: params.wallThicknessM,
+      roof_thickness_m: params.roofThicknessM,
+      insulation_thickness_m: params.insulationThicknessM,
+    }),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.detail || `Architecture geometry generation failed (${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function createOptimizationPlanApi(params: {
+  design: ShelterDesign;
+  initialSimulationId?: string;
+  climateOverride?: Climate;
+}): Promise<OptimizationPlanResponse> {
+  const res = await fetch(`${API_BASE}/optimization/plan`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({
+      design: params.design,
+      initial_simulation_id: params.initialSimulationId,
+      climate_override: params.climateOverride,
+    }),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const d = errBody?.detail;
+    throw new Error(typeof d === 'object' ? (d.message || JSON.stringify(d)) : (d || 'Optimization planning failed.'));
+  }
+  return res.json();
+}
+
+export async function compareTwoElmerRunsApi(params: {
+  design: ShelterDesign;
+  initialSimulationId: string;
+  optimizedSimulationId: string;
+}): Promise<ComparisonResponse> {
+  const res = await fetch(`${API_BASE}/optimization/compare`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({
+      design: params.design,
+      initial_simulation_id: params.initialSimulationId,
+      optimized_simulation_id: params.optimizedSimulationId,
+    }),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.detail || 'Verified comparison failed.');
+  }
+  return res.json();
+}
+
+export async function openInElmerGuiApi(simulationId: string): Promise<ElmerGuiLaunchResponse> {
+  const res = await fetch(`${API_BASE}/thermal-simulation/${encodeURIComponent(simulationId)}/open-gui`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const d = errBody?.detail;
+    throw new Error(typeof d === 'object' ? (d.message || JSON.stringify(d)) : (d || 'Failed to launch ElmerGUI.'));
+  }
+  return res.json();
+}
+
+export async function fetchHeatFluxGraphApi(
+  hourlyData: any[],
+  optimizedHourlyData?: any[],
+  title?: string
+): Promise<string> {
+  const res = await fetch(`${API_BASE}/graph/heat-flux`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      hourly_data: hourlyData,
+      optimized_hourly_data: optimizedHourlyData,
+      title,
+    }),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.detail || 'Heat flux chart failed.');
+  }
+  return URL.createObjectURL(await res.blob());
+}
+
+export async function fetchThermalContourGraphApi(params: {
+  samples: Array<Record<string, number>>;
+  geometry?: ArchitecturalGeometry | Record<string, unknown>;
+  timeLabel?: string;
+  title?: string;
+  plane?: 'plan' | 'section';
+}): Promise<string> {
+  const res = await fetch(`${API_BASE}/graph/thermal-contour`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      samples: params.samples,
+      geometry: params.geometry,
+      time_label: params.timeLabel,
+      title: params.title,
+      plane: params.plane || 'plan',
+    }),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.detail || 'Thermal contour chart failed.');
+  }
+  return URL.createObjectURL(await res.blob());
+}
+
+export async function fetchEnvelopeTransferGraphApi(
+  currentSurfaces: any[],
+  optimizedSurfaces?: any[]
+): Promise<string> {
+  const res = await fetch(`${API_BASE}/graph/envelope-transfer`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      current_surfaces: currentSurfaces,
+      optimized_surfaces: optimizedSurfaces,
+    }),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.detail || 'Envelope transfer chart failed.');
+  }
+  return URL.createObjectURL(await res.blob());
+}
+
+export async function fetchFloorplanPngApi(geometry: ArchitecturalGeometry, title?: string): Promise<string> {
+  const res = await fetch(`${API_BASE}/graph/floorplan`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ geometry, title }),
+  });
+  if (!res.ok) {
+    throw new Error('Floor plan image export failed.');
+  }
+  return URL.createObjectURL(await res.blob());
+}
+
+export function getCaseFileUrl(simulationId: string, name: string): string {
+  return `${API_BASE}/thermal-simulation/${encodeURIComponent(simulationId)}/case-file?name=${encodeURIComponent(name)}`;
+}
+
+export async function fetchComparisonGraphApi(initialHourly: any[], optimizedHourly: any[]): Promise<string> {
+  const res = await fetch(`${API_BASE}/graph/comparison`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ initial_hourly: initialHourly, optimized_hourly: optimizedHourly }),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const detail = errBody?.detail;
+    throw new Error(typeof detail === 'string' ? detail : 'Comparison chart could not be drawn from the Elmer series.');
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function fetchNodalGraphApi(samples: Array<Record<string, number>>): Promise<string> {
+  const res = await fetch(`${API_BASE}/graph/nodal-temperature`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ samples }),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const detail = errBody?.detail;
+    throw new Error(typeof detail === 'string' ? detail : 'Nodal temperature chart could not be drawn.');
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function fetchElmerPdfBlob(payload: Record<string, unknown>): Promise<Blob> {
+  const res = await fetch(`${API_BASE}/report/pdf`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const detail = errBody?.detail;
+    throw new Error(typeof detail === 'string' ? detail : 'PDF report was not generated.');
+  }
+  return res.blob();
+}
+
+export async function downloadElmerPdf(payload: Record<string, unknown>): Promise<void> {
+  const blob = await fetchElmerPdfBlob(payload);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'aashray-elmer-report.pdf';
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 export async function fetchTemperatureGraphApi(hourlyData: any[]): Promise<string> {

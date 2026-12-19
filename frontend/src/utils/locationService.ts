@@ -296,8 +296,9 @@ export async function searchLocations(query: string): Promise<CityLocation[]> {
           if (Math.abs(lat) > 40 || lat > 32) cat = 'Cold and Arid';
           else if (Math.abs(lat) < 28 && Math.abs(lat) > 20) cat = 'Hot and Arid';
 
+          const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'loc';
           return {
-            id: `online_${idx}_${Date.now()}`,
+            id: `online_${slug}_${Math.round(lat * 100)}_${Math.round(lon * 100)}_${idx}`,
             name,
             region: region || country,
             country,
@@ -453,11 +454,21 @@ export async function fetchVerifiedClimateForLocation(
       );
     }
 
-    const t24: number[] = h.temperature_2m.slice(0, 24).map((v: number) => Number(v.toFixed(1)));
-    const rh24: number[] = (h.relative_humidity_2m || []).slice(0, 24).map((v: number) => Number(v.toFixed(1)));
-    const sol24: number[] = (h.shortwave_radiation || []).slice(0, 24).map((v: number) => Number(v.toFixed(1)));
-    const ws24: number[] = (h.wind_speed_10m || []).slice(0, 24).map((v: number) => Number(v.toFixed(1)));
-    const wd24: number[] = (h.wind_direction_10m || []).slice(0, 24).map((v: number) => Number(v.toFixed(1)));
+    const toSafeArray = (arr: unknown): number[] =>
+      Array.isArray(arr)
+        ? arr.slice(0, 24).map(v => (typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(1)) : 0))
+        : [];
+    const rawTemps = h.temperature_2m.slice(0, 24);
+    if (rawTemps.some((v: unknown) => typeof v !== 'number' || !Number.isFinite(v))) {
+      throw new Error(
+        `Incomplete temperature observations for ${city.name}. Please upload a valid .epw weather file.`
+      );
+    }
+    const t24: number[] = rawTemps.map((v: number) => Number(v.toFixed(1)));
+    const rh24: number[] = toSafeArray(h.relative_humidity_2m);
+    const sol24: number[] = toSafeArray(h.shortwave_radiation);
+    const ws24: number[] = toSafeArray(h.wind_speed_10m);
+    const wd24: number[] = toSafeArray(h.wind_direction_10m);
     const meanT = t24.reduce((a, b) => a + b, 0) / 24;
 
     return {

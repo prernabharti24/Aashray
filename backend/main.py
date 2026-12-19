@@ -1,4 +1,5 @@
 import os
+import re
 # Ensure SQLAlchemy pure Python mode to avoid Windows DLL control blocking
 os.environ.setdefault("DISABLE_SQLALCHEMY_CEXT", "1")
 
@@ -20,6 +21,17 @@ from .models import (
     ComparisonResponse,
     DesignReport,
     TemperatureGraphRequest,
+    ComparisonGraphRequest,
+    NodalGraphRequest,
+    PdfFromResultsRequest,
+    ArchitectureGenerateRequest,
+    OptimizationPlanRequest,
+    OptimizationPlanResponse,
+    HeatFluxGraphRequest,
+    ThermalContourGraphRequest,
+    EnvelopeTransferGraphRequest,
+    FloorPlanGraphRequest,
+    ChangeRecord,
     FloorPlanAnalysisResponse,
     FloorPlanSaveRequest,
     UserRegisterRequest,
@@ -37,7 +49,9 @@ from .models import (
     WeatherFetchRequest,
 )
 from .thermal_simulation.elmer_config import detect_elmer_installation, ElmerConfigurationError
-from .thermal_simulation.elmer_service import ElmerExecutionError
+from .thermal_simulation.elmer_service import ElmerExecutionError, ensure_elmer_gui_case_files, launch_elmer_gui
+from .thermal_simulation.geometry_model import build_shelter_geometry
+from .thermal_simulation.optimizer import build_optimization_plan
 from .thermal_simulation.material_properties import MaterialDataUnavailableError
 from .thermal_simulation.simulation_models import (
     ThermalSimulationRunRequest,
@@ -58,7 +72,16 @@ from .weather_service import (
     validate_climate_for_simulation,
     VALID_WEATHER_DATA_TYPES,
 )
-from .chart_service import generate_temperature_chart
+from .chart_service import (
+    generate_comparison_temperature_chart,
+    generate_envelope_transfer_chart,
+    generate_floorplan_figure,
+    generate_heat_flux_chart,
+    generate_nodal_temperature_chart,
+    generate_temperature_chart,
+    generate_thermal_contour_chart,
+)
+from .pdf_report import build_five_page_pdf
 from .floorplan_service import analyze_floorplan_image
 
 app = FastAPI(
@@ -873,9 +896,54 @@ async def run_thermal_simulation(
         raise HTTPException(status_code=500, detail=f"Elmer simulation error: {str(e)}")
 
 
+def _verify_shelter_ownership(
+    db: Session,
+    shelter_id: str,
+    user,
+    require_exists: bool = False,
+) -> Optional[ShelterModel]:
+    """Single reusable shelter ownership check (404 if missing when required, 401/403 if unauthorized)."""
+    shelter = db.query(ShelterModel).filter(ShelterModel.id == shelter_id).first()
+    if not shelter:
+        if require_exists:
+            raise HTTPException(status_code=404, detail="Shelter not found")
+        return None
+    if shelter.user_id:
+        if not user:
+            raise HTTPException(status_code=401, detail="Authentication required to access this shelter.")
+        if str(user.id) != str(shelter.user_id):
+            raise HTTPException(status_code=403, detail="Access denied: You do not own this shelter.")
+    return shelter
+
+
+def _assert_simulation_access(db: Session, simulation_id: str, user) -> None:
+    """Enforces ownership on simulation records and their parent shelters."""
+    rec = crud.get_thermal_simulation_by_id(db, simulation_id)
+    owner_id = rec.user_id if rec else None
+    shelter_id = rec.shelter_id if rec else None
+    if not shelter_id:
+        st = thermal_service.get_job_status(simulation_id, db=db)
+        if st:
+            shelter_id = st.shelter_id
+    if not owner_id and shelter_id:
+        sh = db.query(ShelterModel).filter(ShelterModel.id == shelter_id).first()
+        if sh:
+            owner_id = sh.user_id
+    if owner_id:
+        if not user:
+            raise HTTPException(status_code=401, detail="Authentication required to access this simulation.")
+        if str(user.id) != str(owner_id):
+            raise HTTPException(status_code=403, detail="Access denied: You do not own this simulation.")
+
+
 @app.get("/api/thermal-simulation/{simulation_id}")
-def get_thermal_simulation(simulation_id: str, db: Session = Depends(get_db)):
+def get_thermal_simulation(
+    simulation_id: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
+):
     """Returns simulation status, MySQL metadata, and parsed results if completed."""
+    _assert_simulation_access(db, simulation_id, user)
     rec = crud.get_thermal_simulation_by_id(db, simulation_id)
     status_obj = thermal_service.get_job_status(simulation_id, db=db)
     if not rec and not status_obj:
@@ -897,7 +965,12 @@ def get_thermal_simulation(simulation_id: str, db: Session = Depends(get_db)):
 
 
 @app.get("/api/thermal-simulation/{simulation_id}/status", response_model=ThermalSimulationStatusResponse)
-def get_thermal_simulation_status(simulation_id: str, db: Session = Depends(get_db)):
+def get_thermal_simulation_status(
+    simulation_id: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
+):
+    _assert_simulation_access(db, simulation_id, user)
     status_obj = thermal_service.get_job_status(simulation_id, db=db)
     if not status_obj:
         raise HTTPException(status_code=404, detail="Thermal simulation not found")
@@ -905,7 +978,12 @@ def get_thermal_simulation_status(simulation_id: str, db: Session = Depends(get_
 
 
 @app.get("/api/thermal-simulation/{simulation_id}/results", response_model=ThermalSimulationResult)
-def get_thermal_simulation_results(simulation_id: str, db: Session = Depends(get_db)):
+def get_thermal_simulation_results(
+    simulation_id: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
+):
+    _assert_simulation_access(db, simulation_id, user)
     res = thermal_service.get_job_result(simulation_id, db=db)
     if not res:
         status_obj = thermal_service.get_job_status(simulation_id, db=db)
@@ -922,8 +1000,10 @@ def download_thermal_simulation_artifact(
     simulation_id: str,
     artifact: str = "vtu",
     db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
 ):
     """Downloads real Elmer FEM artifacts: vtu | scalars | sif | log | json."""
+    _assert_simulation_access(db, simulation_id, user)
     if "/" in simulation_id or "\\" in simulation_id or ".." in simulation_id:
         raise HTTPException(status_code=400, detail="Invalid simulation_id")
     sim_dir = os.path.join(SIMULATIONS_ROOT, simulation_id)
@@ -961,6 +1041,326 @@ def download_thermal_simulation_artifact(
             raise HTTPException(status_code=404, detail="elmer_result.json not found")
         return FileResponse(path, filename=f"{simulation_id}_result.json", media_type="application/json")
     raise HTTPException(status_code=400, detail="Unsupported artifact type. Use vtu, scalars, sif, log, or json.")
+
+
+def _simulation_case_dir(simulation_id: str) -> str:
+    """Resolve a generated Elmer case directory without allowing path traversal."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", simulation_id):
+        raise HTTPException(status_code=400, detail="Invalid simulation_id")
+    root = os.path.abspath(SIMULATIONS_ROOT)
+    sim_dir = os.path.abspath(os.path.join(root, simulation_id))
+    if os.path.normcase(sim_dir) != os.path.normcase(os.path.join(root, simulation_id)):
+        raise HTTPException(status_code=400, detail="Invalid simulation_id")
+    if not os.path.isdir(sim_dir):
+        raise HTTPException(status_code=404, detail="Simulation artifacts directory not found")
+    return sim_dir
+
+
+@app.get("/api/thermal-simulation/{simulation_id}/case-manifest")
+def thermal_simulation_case_manifest(
+    simulation_id: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
+):
+    """Absolute paths of the ElmerGrid input, mesh directory, and VTU results for one real case."""
+    _assert_simulation_access(db, simulation_id, user)
+    sim_dir = _simulation_case_dir(simulation_id)
+    results_dir = os.path.join(sim_dir, "results")
+    vtu_names = sorted(f for f in os.listdir(results_dir) if f.endswith(".vtu")) if os.path.isdir(results_dir) else []
+    return {
+        "simulation_id": simulation_id,
+        "simulation_dir": sim_dir,
+        "grd_path": os.path.join(sim_dir, "shelter_mesh.grd"),
+        "mesh_dir": os.path.join(sim_dir, "shelter_mesh"),
+        "mesh_header": os.path.join(sim_dir, "shelter_mesh", "mesh.header"),
+        "mesh_nodes": os.path.join(sim_dir, "shelter_mesh", "mesh.nodes"),
+        "mesh_elements": os.path.join(sim_dir, "shelter_mesh", "mesh.elements"),
+        "result_json": os.path.join(sim_dir, "elmer_result.json"),
+        "vtu_files": [os.path.join(results_dir, name) for name in vtu_names],
+    }
+
+
+@app.get("/api/thermal-simulation/{simulation_id}/case-file")
+def thermal_simulation_case_file(
+    simulation_id: str,
+    name: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
+):
+    """Serves one generated case file so the Three.js viewer and download panel can read real Elmer artifacts."""
+    _assert_simulation_access(db, simulation_id, user)
+    sim_dir = _simulation_case_dir(simulation_id)
+    allowed = {
+        "shelter_mesh.grd": os.path.join(sim_dir, "shelter_mesh.grd"),
+        "mesh.header": os.path.join(sim_dir, "shelter_mesh", "mesh.header"),
+        "mesh.nodes": os.path.join(sim_dir, "shelter_mesh", "mesh.nodes"),
+        "mesh.elements": os.path.join(sim_dir, "shelter_mesh", "mesh.elements"),
+        "mesh.boundary": os.path.join(sim_dir, "shelter_mesh", "mesh.boundary"),
+        "shelter.sif": os.path.join(sim_dir, "shelter.sif"),
+        "case.sif": os.path.join(sim_dir, "case.sif"),
+        "ELMERSOLVER_STARTINFO": os.path.join(sim_dir, "ELMERSOLVER_STARTINFO"),
+        "elmer_solver.log": os.path.join(sim_dir, "elmer_solver.log"),
+        "elmer_grid.log": os.path.join(sim_dir, "elmer_grid.log"),
+        "elmer_result.json": os.path.join(sim_dir, "elmer_result.json"),
+        "geometry.json": os.path.join(sim_dir, "geometry.json"),
+        "simulation_metadata.json": os.path.join(sim_dir, "simulation_metadata.json"),
+    }
+    if name in allowed:
+        path = allowed[name]
+        media = "application/json" if name.endswith(".json") else "text/plain"
+    elif re.fullmatch(r"case_t\d{4}\.vtu", name or ""):
+        path = os.path.join(sim_dir, "results", name)
+        media = "application/xml"
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported case file")
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail=f"Case file not found: {name}")
+    return FileResponse(path, filename=name, media_type=media)
+
+
+@app.get("/api/thermal-simulation/{simulation_id}/artifacts")
+def thermal_simulation_artifacts(
+    simulation_id: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
+):
+    """Ensures case.sif / ELMERSOLVER_STARTINFO exist and returns full artifact manifest for ElmerGUI inspection."""
+    _assert_simulation_access(db, simulation_id, user)
+    sim_dir = _simulation_case_dir(simulation_id)
+    files = ensure_elmer_gui_case_files(sim_dir)
+    cfg = detect_elmer_installation(verify_execution=False)
+    meta = None
+    meta_path = os.path.join(sim_dir, "simulation_metadata.json")
+    if os.path.isfile(meta_path):
+        import json as _json
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            meta = _json.load(mf)
+    return {
+        "simulation_id": simulation_id,
+        "elmer_gui_available": cfg.gui_available,
+        "elmer_gui_path": cfg.gui_path,
+        "files": files,
+        "metadata": meta,
+    }
+
+
+@app.post("/api/thermal-simulation/{simulation_id}/open-gui")
+def open_simulation_in_elmer_gui(
+    simulation_id: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_optional_current_user),
+):
+    """
+    Launches the actual installed ElmerGUI desktop executable with this simulation's
+    case directory (containing shelter_mesh, shelter_mesh.grd, case.sif, ELMERSOLVER_STARTINFO).
+    Never fakes an Elmer interface and honestly states that CLI ElmerSolver performed the solve.
+    """
+    _assert_simulation_access(db, simulation_id, user)
+    sim_dir = _simulation_case_dir(simulation_id)
+    try:
+        return launch_elmer_gui(sim_dir)
+    except ElmerConfigurationError as e:
+        raise HTTPException(status_code=503, detail={"error_code": "ELMER_GUI_NOT_FOUND", "message": str(e)})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to launch ElmerGUI: {str(e)}")
+
+
+# ==========================================
+# PARAMETRIC ARCHITECTURE & OPTIMIZATION WORKFLOW APIs
+# ==========================================
+
+@app.post("/api/architecture/generate")
+def generate_architecture_geometry(req: ArchitectureGenerateRequest, db: Session = Depends(get_db)):
+    """
+    Generates the canonical parametric architectural geometry JSON used identically by:
+      - Current / Modified 2D Floor Plan (SVG + PDF)
+      - Current / Modified 3D Model (Three.js + PDF)
+      - Elmer FEM mesh metadata
+    """
+    mats_db = crud.get_materials_dict(db)
+
+    def _thick(grp: str, mid: str, default: float) -> float:
+        m = next((x for x in mats_db.get(grp, []) if x.get("id") == mid), None)
+        if m and m.get("thickness_m") is not None:
+            return float(m["thickness_m"])
+        return default
+
+    wall_t = req.wall_thickness_m if req.wall_thickness_m is not None else _thick("wall_materials", req.design.wall_material_id, 0.23)
+    roof_t = req.roof_thickness_m if req.roof_thickness_m is not None else _thick("roof_materials", req.design.roof_material_id, 0.15)
+    ins_t = (
+        0.0
+        if req.design.insulation_id in (None, "", "none")
+        else (req.insulation_thickness_m if req.insulation_thickness_m is not None else _thick("insulation_materials", req.design.insulation_id, 0.05))
+    )
+    geom = build_shelter_geometry(
+        design=req.design,
+        wall_thickness_m=wall_t,
+        roof_thickness_m=roof_t,
+        floor_thickness_m=req.floor_thickness_m,
+        insulation_thickness_m=ins_t,
+        design_version=req.design_version,
+    )
+    return geom
+
+
+@app.post("/api/optimization/plan", response_model=OptimizationPlanResponse)
+def create_optimization_plan(
+    req: OptimizationPlanRequest,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user),
+):
+    """
+    Builds a transparent climate-specific optimization plan (geometry, materials, orientation, openings)
+    from verified climate data + current Elmer simulation results without overwriting the original design.
+    """
+    import hashlib as _hl
+    import json as _json
+    import uuid as _uuid
+
+    _verify_shelter_ownership(db, req.design.id, user, require_exists=False)
+
+    climate = req.climate_override or crud.get_climate_by_id(db, req.design.location_id)
+    validate_climate_for_simulation(climate, req.design.location_id)
+    materials_db = crud.get_materials_dict(db)
+
+    cur_elmer = None
+    if req.initial_simulation_id:
+        cur_elmer = thermal_service.get_job_result(req.initial_simulation_id, db=db)
+    if cur_elmer is None:
+        latest = crud.get_latest_thermal_simulation_by_shelter(db, req.design.id, design_version="current")
+        if latest:
+            cur_elmer = thermal_service.get_job_result(latest.simulation_id, db=db)
+
+    mat_perf = cur_elmer.material_performance if cur_elmer else []
+    plan = build_optimization_plan(
+        design=req.design,
+        climate=climate,
+        material_performance=mat_perf,
+        materials_db=materials_db,
+    )
+
+    def _thick(grp: str, mid: str, default: float) -> float:
+        m = next((x for x in materials_db.get(grp, []) if x.get("id") == mid), None)
+        if m and m.get("thickness_m") is not None:
+            return float(m["thickness_m"])
+        return default
+
+    cur_wall_t = (cur_elmer.geometry.get("parameters", {}).get("wall_thickness_m") if cur_elmer else None) or _thick("wall_materials", req.design.wall_material_id, 0.23)
+    cur_roof_t = (cur_elmer.geometry.get("parameters", {}).get("roof_thickness_m") if cur_elmer else None) or _thick("roof_materials", req.design.roof_material_id, 0.15)
+    cur_ins_t = (cur_elmer.geometry.get("parameters", {}).get("insulation_thickness_m") if cur_elmer else None) or (
+        0.0 if req.design.insulation_id in (None, "", "none") else _thick("insulation_materials", req.design.insulation_id, 0.05)
+    )
+    cur_geom = (cur_elmer.geometry if cur_elmer and cur_elmer.geometry.get("envelope") else None) or build_shelter_geometry(
+        req.design, cur_wall_t, cur_roof_t, 0.15, cur_ins_t, design_version="current"
+    )
+
+    opt_design = ShelterDesign(**plan["optimized_design"])
+    ov = plan["thickness_overrides"]
+    opt_wall_t = ov.get("wall_thickness_m", _thick("wall_materials", opt_design.wall_material_id, cur_wall_t))
+    opt_roof_t = ov.get("roof_thickness_m", _thick("roof_materials", opt_design.roof_material_id, cur_roof_t))
+    opt_ins_t = 0.0 if opt_design.insulation_id in (None, "", "none") else ov.get("insulation_thickness_m", _thick("insulation_materials", opt_design.insulation_id, 0.06))
+    opt_geom = build_shelter_geometry(
+        opt_design, opt_wall_t, opt_roof_t, 0.15, opt_ins_t, design_version="optimized"
+    )
+
+    climate_blob = _json.dumps(
+        {
+            "id": climate.get("id"),
+            "hourly_outdoor_temp": climate.get("hourly_outdoor_temp"),
+            "hourly_solar_irradiance": climate.get("hourly_solar_irradiance"),
+            "hourly_wind_speed": climate.get("hourly_wind_speed"),
+        },
+        sort_keys=True,
+        default=str,
+    )
+    c_hash = _hl.sha256(climate_blob.encode("utf-8")).hexdigest()[:16]
+    run_id = f"opt_{_uuid.uuid4().hex[:12]}"
+
+    # Persist original geometry & draft optimization run without overwriting original shelter
+    try:
+        if db.query(ShelterModel).filter(ShelterModel.id == req.design.id).first():
+            crud.update_shelter(db, req.design.id, {
+                "geometry_config": cur_geom,
+                "optimized_geometry_config": opt_geom,
+            })
+            crud.save_optimization_run(db, {
+                "id": run_id,
+                "shelter_id": req.design.id,
+                "user_id": user.id if user else req.design.user_id,
+                "status": "pending",
+                "engine": "elmer_fem",
+                "progress_stage": "Optimization plan generated (awaiting optimized Elmer simulation)",
+                "initial_simulation_id": cur_elmer.simulation_id if cur_elmer else None,
+                "climate_dataset_id": str(climate.get("id") or req.design.location_id),
+                "climate_dataset_hash": c_hash,
+                "climate_regime": plan["climate_regime"],
+                "objective_name": plan["climate_regime_label"],
+                "recommendation_status": "pending",
+                "changes_json": plan["change_records"],
+                "reasoning_json": plan["reasons"],
+                "current_design_json": req.design.model_dump(),
+                "optimized_design_json": opt_design.model_dump(),
+                "current_geometry_json": cur_geom,
+                "optimized_geometry_json": opt_geom,
+                "thickness_overrides_json": ov,
+            })
+    except Exception:
+        pass
+
+    return OptimizationPlanResponse(
+        optimization_run_id=run_id,
+        shelter_id=req.design.id,
+        initial_simulation_id=cur_elmer.simulation_id if cur_elmer else None,
+        climate_dataset_id=str(climate.get("id") or req.design.location_id),
+        climate_dataset_hash=c_hash,
+        climate_regime=plan["climate_regime"],
+        objective_name=plan["climate_regime_label"],
+        current_design=req.design,
+        optimized_design=opt_design,
+        current_geometry=cur_geom,
+        optimized_geometry=opt_geom,
+        thickness_overrides=ov,
+        change_records=[ChangeRecord(**c) for c in plan["change_records"]],
+        architectural_reasoning=plan["reasons"],
+        is_cold=plan["is_cold"],
+    )
+
+
+@app.post("/api/optimization/compare", response_model=ComparisonResponse)
+async def compare_two_elmer_runs(
+    payload: Dict[str, Any],
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user),
+):
+    """
+    Produces a verified ComparisonResponse from two already-completed Elmer FEM simulation IDs.
+    Enforces ownership, identical climate dataset hash, and aligned timestamps.
+    """
+    design_raw = payload.get("design")
+    initial_sim_id = payload.get("initial_simulation_id")
+    optimized_sim_id = payload.get("optimized_simulation_id")
+    if not design_raw or not initial_sim_id or not optimized_sim_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Both initial_simulation_id and optimized_simulation_id (plus design) are required for verified comparison.",
+        )
+    if initial_sim_id == optimized_sim_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Baseline and optimized simulation IDs must be distinct Elmer runs.",
+        )
+    design = ShelterDesign(**design_raw)
+    _verify_shelter_ownership(db, design.id, user, require_exists=False)
+    try:
+        return await run_in_threadpool(
+            thermal_service.generate_elmer_recommendation,
+            design,
+            db,
+            initial_sim_id,
+            optimized_sim_id,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 @app.get("/api/simulations/{sim_id}")
@@ -1028,6 +1428,7 @@ def delete_simulation(
 @app.post("/api/recommend", response_model=ComparisonResponse)
 async def get_recommendation(
     design: ShelterDesign,
+    initial_simulation_id: Optional[str] = None,
     db: Session = Depends(get_db),
     user = Depends(get_optional_current_user)
 ):
@@ -1048,7 +1449,12 @@ async def get_recommendation(
         # Save base shelter design in MySQL
         crud.create_shelter(db, design)
 
-        comparison = await run_in_threadpool(thermal_service.generate_elmer_recommendation, design, db)
+        comparison = await run_in_threadpool(
+            thermal_service.generate_elmer_recommendation,
+            design,
+            db,
+            initial_simulation_id,
+        )
 
         comparison.recommended_design.user_id = user.id if user else None
 
@@ -1530,6 +1936,112 @@ def delete_user(user_id: str, db: Session = Depends(get_db)):
 # ==========================================
 # MATPLOTLIB GRAPH ENDPOINTS
 # ==========================================
+
+@app.post("/api/report/pdf")
+def render_report_pdf(req: PdfFromResultsRequest, db: Session = Depends(get_db)):
+    """
+    Renders a five-page PDF engineering dossier from real Elmer results and geometry.
+    Does not invent an optimized curve when comparison is omitted.
+    """
+    engine = req.simulation_result.engine_used or ""
+    if "Elmer" not in engine:
+        raise HTTPException(
+            status_code=422,
+            detail="PDF report requires an Elmer FEM result. A reduced-order series will not be substituted.",
+        )
+    materials_db = req.materials_db or crud.get_materials_dict(db)
+    climate_info = req.climate_info or crud.get_climate_by_id(db, req.design.location_id) or {}
+    try:
+        pdf_bytes = build_five_page_pdf(
+            design=req.design,
+            climate_info=climate_info,
+            simulation_result=req.simulation_result,
+            comparison=req.comparison,
+            nodal_samples=req.nodal_samples,
+            current_geometry=req.current_geometry,
+            optimized_geometry=req.optimized_geometry,
+            current_thermal_result=req.current_thermal_result,
+            optimized_thermal_result=req.optimized_thermal_result,
+            materials_db=materials_db,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="aashray-elmer-report.pdf"'},
+    )
+
+
+@app.post("/api/graph/heat-flux")
+def get_heat_flux_graph(req: HeatFluxGraphRequest):
+    try:
+        image_bytes = generate_heat_flux_chart(req.hourly_data, req.optimized_hourly_data, req.title)
+        return Response(content=image_bytes, media_type="image/png")
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Heat flux graph error: {str(e)}")
+
+
+@app.post("/api/graph/thermal-contour")
+def get_thermal_contour_graph(req: ThermalContourGraphRequest):
+    try:
+        image_bytes = generate_thermal_contour_chart(
+            req.samples,
+            geometry=req.geometry,
+            time_label=req.time_label,
+            title=req.title,
+            plane=req.plane,
+        )
+        return Response(content=image_bytes, media_type="image/png")
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Thermal contour graph error: {str(e)}")
+
+
+@app.post("/api/graph/envelope-transfer")
+def get_envelope_transfer_graph(req: EnvelopeTransferGraphRequest):
+    try:
+        image_bytes = generate_envelope_transfer_chart(req.current_surfaces, req.optimized_surfaces)
+        return Response(content=image_bytes, media_type="image/png")
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Envelope transfer graph error: {str(e)}")
+
+
+@app.post("/api/graph/floorplan")
+def get_floorplan_graph(req: FloorPlanGraphRequest):
+    try:
+        image_bytes = generate_floorplan_figure(req.geometry, req.title)
+        return Response(content=image_bytes, media_type="image/png")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Floor plan render error: {str(e)}")
+
+
+@app.post("/api/graph/comparison")
+def get_comparison_graph(req: ComparisonGraphRequest):
+    try:
+        image_bytes = generate_comparison_temperature_chart(req.initial_hourly, req.optimized_hourly)
+        return Response(content=image_bytes, media_type="image/png")
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Graph generation error: {str(e)}")
+
+
+@app.post("/api/graph/nodal-temperature")
+def get_nodal_temperature_graph(req: NodalGraphRequest):
+    try:
+        image_bytes = generate_nodal_temperature_chart(req.samples)
+        return Response(content=image_bytes, media_type="image/png")
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Graph generation error: {str(e)}")
+
 
 @app.post("/api/graph/temperature")
 def get_temperature_graph(req: TemperatureGraphRequest):

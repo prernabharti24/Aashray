@@ -356,6 +356,15 @@ def fetch_real_weather(
     """
     if mode not in ("live", "historical"):
         raise ValueError("mode must be 'live' or 'historical'.")
+    if not (-90.0 <= float(latitude) <= 90.0):
+        raise ValueError(f"Invalid latitude {latitude}: must be between -90 and 90.")
+    if not (-180.0 <= float(longitude) <= 180.0):
+        raise ValueError(f"Invalid longitude {longitude}: must be between -180 and 180.")
+    if mode == "historical" and date:
+        try:
+            datetime.strptime(date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{date}': expected YYYY-MM-DD.") from exc
 
     hourly_vars = "temperature_2m,relative_humidity_2m,shortwave_radiation,wind_speed_10m,wind_direction_10m"
 
@@ -476,6 +485,8 @@ def validate_climate_for_simulation(climate: Optional[Dict[str, Any]], location_
             f"Weather dataset for '{climate.get('name', location_id)}' is marked unavailable. "
             "Upload a valid .epw file or fetch real meteorological observations before running simulation."
         )
+    import math
+
     temps = climate.get("hourly_outdoor_temp")
     solar = climate.get("hourly_solar_irradiance")
     wind = climate.get("hourly_wind_speed")
@@ -485,3 +496,7 @@ def validate_climate_for_simulation(climate: Optional[Dict[str, Any]], location_
         raise WeatherUnavailableError(f"Weather dataset for '{location_id}' lacks a complete 24-hour solar radiation series.")
     if not isinstance(wind, list) or len(wind) < 24:
         raise WeatherUnavailableError(f"Weather dataset for '{location_id}' lacks a complete 24-hour wind speed series.")
+    for label, arr in (("outdoor temperature", temps[:24]), ("solar irradiance", solar[:24]), ("wind speed", wind[:24])):
+        for val in arr:
+            if val is None or not math.isfinite(float(val)):
+                raise WeatherUnavailableError(f"Weather dataset for '{location_id}' contains missing or non-finite {label} values.")

@@ -217,3 +217,80 @@ def test_pdf_upload_analysis():
     assert result["length_m"] == 8.0
     assert result["width_m"] is not None
     assert result["preview_image"].startswith("data:image/png;base64,")
+
+
+def test_unitless_mm_dimension_parsing():
+    assert parse_dimension_value("7000") == (7.0, "mm (inferred)")
+    assert parse_dimension_value("11725") == (11.73, "mm (inferred)")
+    assert parse_dimension_value("11,725") == (11.73, "mm (inferred)")
+
+
+def test_ocr_unitless_mm_and_room_extraction_end_to_end():
+    from backend.models import ShelterDesign, AdvancedSettings
+    from backend.thermal_simulation.geometry_model import build_shelter_geometry
+
+    # Create a crisp synthetic architectural floor plan with unitless mm edge labels (7000, 11725)
+    # and 4 distinct internal rooms (BEDROOM, KITCHEN, LIVING, BATHROOM)
+    img = np.full((900, 1200, 3), 255, dtype=np.uint8)
+    # Outer walls
+    cv2.rectangle(img, (180, 140), (1020, 740), (0, 0, 0), 8)
+    # Internal partitions (2x2 room grid)
+    cv2.line(img, (600, 140), (600, 740), (0, 0, 0), 6)
+    cv2.line(img, (180, 440), (1020, 440), (0, 0, 0), 6)
+
+    # Edge dimension labels (unitless mm)
+    cv2.putText(img, "11725", (540, 105), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 0, 0), 2, cv2.LINE_AA)
+    cv2.putText(img, "7000", (65, 450), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 0, 0), 2, cv2.LINE_AA)
+
+    # Room labels
+    cv2.putText(img, "LIVING", (310, 290), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
+    cv2.putText(img, "KITCHEN", (740, 290), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
+    cv2.putText(img, "BEDROOM", (300, 590), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
+    cv2.putText(img, "BATHROOM", (730, 590), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
+
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    result = analyze_floorplan_image(buf.tobytes(), "plan_mm.png")
+    assert result["success"] is True
+    assert result["has_dimensions"] is True
+    assert abs(result["length_m"] - 11.73) < 0.05
+    assert abs(result["width_m"] - 7.0) < 0.05
+
+    layout = result.get("extracted_layout")
+    assert layout is not None
+    assert len(layout["rooms"]) >= 4
+    labels_lower = " ".join(r["label"].lower() for r in layout["rooms"])
+    assert any(k in labels_lower for k in ("living", "kitchen", "bedroom", "bathroom"))
+
+    # Validate Pydantic response schema compatibility (DetectedAnnotation.box)
+    from backend.models import FloorPlanAnalysisResponse
+    validated = FloorPlanAnalysisResponse(**result)
+    assert len(validated.annotations) >= 2
+    assert all(isinstance(a.box, list) and len(a.box) == 4 for a in validated.annotations)
+
+    # Verify canonical geometry renders extracted rooms instead of default Community Shelter template
+    design = ShelterDesign(
+        id="fp_test_01",
+        name="Uploaded Plan Test",
+        location_id="ladakh",
+        shelter_type="Community Shelter",
+        length_m=result["length_m"],
+        width_m=result["width_m"],
+        height_m=2.8,
+        advanced_settings=AdvancedSettings(
+            custom_rooms=layout["rooms"],
+            custom_partitions=layout.get("partitions", []),
+            extracted_layout=layout,
+        ),
+    )
+    geom = build_shelter_geometry(
+        design,
+        wall_thickness_m=0.23,
+        roof_thickness_m=0.15,
+        floor_thickness_m=0.15,
+    )
+    geom_labels = [r["label"] for r in geom["rooms"]]
+    assert "Communal Gathering Hall" not in geom_labels
+    assert len(geom["rooms"]) >= 4
+    assert any(w.get("role") == "partition" for w in geom["walls"])
+

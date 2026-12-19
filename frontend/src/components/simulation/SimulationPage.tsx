@@ -5,6 +5,8 @@ import {
   ArrowRight,
   CheckCircle2,
   Cpu,
+  Download,
+  ExternalLink,
   Layers,
   MapPin,
   Play,
@@ -13,6 +15,9 @@ import {
   Thermometer,
 } from 'lucide-react';
 import { useShelter } from '../../context/ShelterContext';
+import { getCaseFileUrl, openInElmerGuiApi } from '../../services/api';
+import type { ElmerGuiLaunchResponse } from '../../types';
+import { StageNavBar } from '../workflow/StageNavBar';
 
 export const SimulationPage: React.FC = () => {
   const {
@@ -36,6 +41,20 @@ export const SimulationPage: React.FC = () => {
   const [steadyStateHour, setSteadyStateHour] = useState<number>(2);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [hasCompletedRun, setHasCompletedRun] = useState<boolean>(false);
+  const [guiResp, setGuiResp] = useState<ElmerGuiLaunchResponse | null>(null);
+  const [guiError, setGuiError] = useState<string | null>(null);
+
+  const handleOpenElmerGui = async () => {
+    if (!thermalResult?.simulation_id) return;
+    setGuiError(null);
+    setGuiResp(null);
+    try {
+      const resp = await openInElmerGuiApi(thermalResult.simulation_id);
+      setGuiResp(resp);
+    } catch (err: unknown) {
+      setGuiError(err instanceof Error ? err.message : 'Unable to launch ElmerGUI desktop application.');
+    }
+  };
 
   useEffect(() => {
     if (!elmerHealth) {
@@ -342,15 +361,52 @@ export const SimulationPage: React.FC = () => {
                 : 'Ready to generate ElmerGrid hexahedral mesh, write .sif physics deck, and execute ElmerSolver.exe.'}
             </div>
             {(hasCompletedRun || thermalResult) && !isLoading && (
-              <div className="pt-2">
-                <button
-                  type="button"
-                  onClick={() => setActivePage('results')}
-                  className="inline-flex items-center space-x-1.5 text-xs font-bold text-forest hover:text-earth cursor-pointer"
-                >
-                  <span>Inspect Detailed Elmer FEM Results &amp; 3D Contours</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
+              <div className="pt-2 space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleOpenElmerGui}
+                    disabled={!thermalResult?.simulation_id}
+                    className="px-3.5 py-2 rounded-xl bg-[#9A4E16] hover:bg-[#7F3F11] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center space-x-1.5 cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open in ElmerGUI</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActivePage('results')}
+                    className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-white border border-[#D5D3C5] text-xs font-bold text-forest hover:text-earth cursor-pointer"
+                  >
+                    <span>Inspect Thermal Results &amp; Charts</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {thermalResult?.simulation_id && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(['case.sif', 'ELMERSOLVER_STARTINFO', 'elmer_solver.log', 'geometry.json', 'simulation_metadata.json'] as const).map(fname => (
+                      <a
+                        key={fname}
+                        href={getCaseFileUrl(thermalResult.simulation_id, fname)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2 py-1 rounded-md bg-white border border-[#D5D3C5] hover:border-[#064C42] text-[10px] font-bold text-[#064C42] inline-flex items-center space-x-1"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>{fname}</span>
+                      </a>
+                    ))}
+                  </div>
+                )}
+                {guiResp && (
+                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-950">
+                    <strong>ElmerGUI Launched (PID {guiResp.pid}):</strong> {guiResp.note}
+                  </div>
+                )}
+                {guiError && (
+                  <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-[11px] text-red-900">
+                    {guiError}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -455,6 +511,14 @@ export const SimulationPage: React.FC = () => {
           )}
         </div>
       </div>
+
+      <StageNavBar
+        backPage="current-model"
+        backLabel="Back to Current 2D & 3D Model"
+        nextPage="results"
+        nextLabel="Continue to Thermal Results"
+        nextDisabled={!thermalResult}
+      />
     </div>
   );
 };

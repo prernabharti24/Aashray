@@ -9,6 +9,13 @@ class AdvancedSettings(BaseModel):
     internal_heat_gain_w: float = Field(default=150.0, description="Heat from occupants & lighting (W)")
     ground_coupling_factor: float = Field(default=0.7, description="Ground thermal coupling factor")
     time_step_sec: int = Field(default=3600, description="Physics numerical time step in seconds")
+    custom_rooms: Optional[List[Dict[str, Any]]] = None
+    custom_partitions: Optional[List[Dict[str, Any]]] = None
+    custom_doors: Optional[List[Dict[str, Any]]] = None
+    custom_windows: Optional[List[Dict[str, Any]]] = None
+    wall_thickness_override_m: Optional[float] = None
+    roof_type_override: Optional[str] = None
+    extracted_layout: Optional[Dict[str, Any]] = None
 
 class ShelterDesign(BaseModel):
     id: str = "shelter_01"
@@ -102,6 +109,15 @@ class ComparisonMetric(BaseModel):
     is_better: bool
     explanation: str
 
+class ChangeRecord(BaseModel):
+    parameter: str
+    category: str = "envelope"
+    current_value: str
+    recommended_value: str
+    reason: str
+    expected_effect: str
+
+
 class ComparisonResponse(BaseModel):
     current_design: ShelterDesign
     recommended_design: ShelterDesign
@@ -109,6 +125,23 @@ class ComparisonResponse(BaseModel):
     recommended_result: SimulationResult
     metrics: List[ComparisonMetric]
     architectural_reasoning: List[str]
+    optimization_method: str = "weighted_rule"
+    optimization_run_id: Optional[str] = None
+    climate_regime: Optional[str] = None
+    objective_name: Optional[str] = None
+    current_score: Optional[float] = None
+    optimized_score: Optional[float] = None
+    recommendation_status: str = "improved"  # 'improved' | 'not_recommended' | 'neutral'
+    change_records: List[ChangeRecord] = []
+    initial_simulation_id: Optional[str] = None
+    optimized_simulation_id: Optional[str] = None
+    initial_geometry: Optional[Dict[str, Any]] = None
+    optimized_geometry: Optional[Dict[str, Any]] = None
+    geometry_changes: List[str] = []
+    climate_dataset_id: Optional[str] = None
+    climate_dataset_hash: Optional[str] = None
+    limitations: List[str] = []
+    thickness_overrides: Dict[str, float] = {}
 
 class DesignReport(BaseModel):
     title: str
@@ -123,6 +156,85 @@ class DesignReport(BaseModel):
 
 class TemperatureGraphRequest(BaseModel):
     hourly_data: List[Dict[str, Any]]
+
+
+class ComparisonGraphRequest(BaseModel):
+    initial_hourly: List[Dict[str, Any]]
+    optimized_hourly: List[Dict[str, Any]]
+
+
+class NodalGraphRequest(BaseModel):
+    samples: List[Dict[str, Any]]
+
+
+class PdfFromResultsRequest(BaseModel):
+    design: ShelterDesign
+    climate_info: Dict[str, Any] = {}
+    simulation_result: SimulationResult
+    comparison: Optional[ComparisonResponse] = None
+    nodal_samples: Optional[List[Dict[str, Any]]] = None
+    current_geometry: Optional[Dict[str, Any]] = None
+    optimized_geometry: Optional[Dict[str, Any]] = None
+    current_thermal_result: Optional[Dict[str, Any]] = None
+    optimized_thermal_result: Optional[Dict[str, Any]] = None
+    materials_db: Optional[Dict[str, Any]] = None
+
+
+class ArchitectureGenerateRequest(BaseModel):
+    design: ShelterDesign
+    design_version: str = "current"
+    wall_thickness_m: Optional[float] = None
+    roof_thickness_m: Optional[float] = None
+    floor_thickness_m: float = 0.15
+    insulation_thickness_m: Optional[float] = None
+
+
+class OptimizationPlanRequest(BaseModel):
+    design: ShelterDesign
+    initial_simulation_id: Optional[str] = None
+    climate_override: Optional[Dict[str, Any]] = None
+
+
+class OptimizationPlanResponse(BaseModel):
+    optimization_run_id: str
+    shelter_id: str
+    initial_simulation_id: Optional[str] = None
+    climate_dataset_id: str
+    climate_dataset_hash: str
+    climate_regime: str
+    objective_name: str
+    current_design: ShelterDesign
+    optimized_design: ShelterDesign
+    current_geometry: Dict[str, Any]
+    optimized_geometry: Dict[str, Any]
+    thickness_overrides: Dict[str, float]
+    change_records: List[ChangeRecord]
+    architectural_reasoning: List[str]
+    is_cold: bool
+
+
+class HeatFluxGraphRequest(BaseModel):
+    hourly_data: List[Dict[str, Any]]
+    optimized_hourly_data: Optional[List[Dict[str, Any]]] = None
+    title: Optional[str] = None
+
+
+class ThermalContourGraphRequest(BaseModel):
+    samples: List[Dict[str, Any]]
+    geometry: Optional[Dict[str, Any]] = None
+    time_label: Optional[str] = None
+    title: Optional[str] = None
+    plane: str = "plan"  # 'plan' (x-z) | 'section' (x-y)
+
+
+class EnvelopeTransferGraphRequest(BaseModel):
+    current_surfaces: List[Dict[str, Any]]
+    optimized_surfaces: Optional[List[Dict[str, Any]]] = None
+
+
+class FloorPlanGraphRequest(BaseModel):
+    geometry: Dict[str, Any]
+    title: Optional[str] = None
 
 class DetectedAnnotation(BaseModel):
     text: str
@@ -143,6 +255,7 @@ class FloorPlanAnalysisResponse(BaseModel):
     confidence: float = 0.0
     message: str = ""
     annotations: List[DetectedAnnotation] = []
+    extracted_layout: Optional[Dict[str, Any]] = None
     preview_image: str = ""
     raw_preview_image: str = ""
     image_width: int = 0

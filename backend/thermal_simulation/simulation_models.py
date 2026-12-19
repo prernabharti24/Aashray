@@ -16,6 +16,8 @@ class ThermalLayerInput(BaseModel):
 class ThermalSimulationRunRequest(BaseModel):
     design: ShelterDesign
     simulation_type: str = Field(default="transient", description="'steady_state' or 'transient'")
+    design_version: str = Field(default="current", description="'current' or 'optimized'")
+    parent_simulation_id: Optional[str] = None
     wall_thickness_m: Optional[float] = Field(default=None, gt=0.01, le=1.5)
     roof_thickness_m: Optional[float] = Field(default=None, gt=0.001, le=1.0)
     insulation_thickness_m: Optional[float] = Field(default=None, ge=0.0, le=0.5)
@@ -102,6 +104,8 @@ class ThermalSimulationResult(BaseModel):
     simulation_id: str
     shelter_id: str
     shelter_name: str
+    design_version: str = "current"
+    parent_simulation_id: Optional[str] = None
     simulation_type: str
     engine_used: str = "Elmer FEM Heat Equation Solver (HeatSolve)"
     status: str = "completed"
@@ -127,6 +131,8 @@ class ThermalSimulationResult(BaseModel):
     hourly_data: List[ElmerHourlyPoint]
     surface_temperatures_3d: Dict[str, float] = {}
     nodal_temperature_range_c: Dict[str, Any] = {}
+    nodal_temperature_samples: List[Dict[str, Any]] = []
+    geometry: Dict[str, Any] = {}
     timestep_metadata: Dict[str, Any] = {}
     # Provenance & solver execution metadata
     weather_provenance: Dict[str, Any] = {}

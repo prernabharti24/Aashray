@@ -16,14 +16,21 @@ import {
 } from 'lucide-react';
 import { useShelter } from '../../context/ShelterContext';
 import {
+  fetchComparisonGraphApi,
+  fetchEnvelopeTransferGraphApi,
+  fetchHeatFluxGraphApi,
+  fetchNodalGraphApi,
   fetchTemperatureGraphApi,
+  fetchThermalContourGraphApi,
   getThermalSimulationDownloadUrl,
 } from '../../services/api';
+import { StageNavBar } from '../workflow/StageNavBar';
 
 export const ResultsPage: React.FC = () => {
   const {
     thermalResult,
     simulationResult,
+    comparisonResult,
     setActivePage,
     runComparison,
     setIsComparisonOpen,
@@ -33,6 +40,14 @@ export const ResultsPage: React.FC = () => {
 
   const [graphUrl, setGraphUrl] = useState<string | null>(null);
   const [graphError, setGraphError] = useState<string | null>(null);
+  const [compareGraphUrl, setCompareGraphUrl] = useState<string | null>(null);
+  const [compareGraphError, setCompareGraphError] = useState<string | null>(null);
+  const [nodalGraphUrl, setNodalGraphUrl] = useState<string | null>(null);
+  const [nodalGraphError, setNodalGraphError] = useState<string | null>(null);
+  const [fluxGraphUrl, setFluxGraphUrl] = useState<string | null>(null);
+  const [contourUrl, setContourUrl] = useState<string | null>(null);
+  const [contourPlane, setContourPlane] = useState<'plan' | 'section'>('plan');
+  const [transferUrl, setTransferUrl] = useState<string | null>(null);
   const [compareError, setCompareError] = useState<string | null>(null);
 
   const hourlySource = useMemo(
@@ -89,6 +104,125 @@ export const ResultsPage: React.FC = () => {
       }
     };
   }, [hourlySource, hourlyValidationError]);
+
+  useEffect(() => {
+    const samples = thermalResult?.nodal_temperature_samples;
+    if (!samples || samples.length === 0) {
+      setNodalGraphUrl(null);
+      setNodalGraphError(thermalResult ? 'Elmer nodal temperature samples were not returned, so the distribution chart is hidden.' : null);
+      return;
+    }
+    let active = true;
+    let objectUrl: string | null = null;
+    fetchNodalGraphApi(samples)
+      .then(url => {
+        if (!active) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        objectUrl = url;
+        setNodalGraphError(null);
+        setNodalGraphUrl(url);
+      })
+      .catch(err => {
+        if (active) {
+          setNodalGraphUrl(null);
+          setNodalGraphError(err instanceof Error ? err.message : 'Nodal chart failed.');
+        }
+      });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [thermalResult]);
+
+  useEffect(() => {
+    const initial = comparisonResult?.current_result?.hourly_data;
+    const optimized = comparisonResult?.recommended_result?.hourly_data;
+    if (!initial?.length || !optimized?.length) {
+      setCompareGraphUrl(null);
+      return;
+    }
+    let active = true;
+    let objectUrl: string | null = null;
+    fetchComparisonGraphApi(initial, optimized)
+      .then(url => {
+        if (!active) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        objectUrl = url;
+        setCompareGraphError(null);
+        setCompareGraphUrl(url);
+      })
+      .catch(err => {
+        if (active) {
+          setCompareGraphUrl(null);
+          setCompareGraphError(err instanceof Error ? err.message : 'Comparison chart failed.');
+        }
+      });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [comparisonResult]);
+
+  useEffect(() => {
+    if (!thermalResult?.hourly_data?.length) {
+      setFluxGraphUrl(null);
+      setTransferUrl(null);
+      return;
+    }
+    let active = true;
+    const urls: string[] = [];
+    fetchHeatFluxGraphApi(thermalResult.hourly_data)
+      .then(u => {
+        if (!active) { URL.revokeObjectURL(u); return; }
+        urls.push(u);
+        setFluxGraphUrl(u);
+      })
+      .catch(() => { if (active) setFluxGraphUrl(null); });
+
+    if (thermalResult.surface_performance?.length) {
+      fetchEnvelopeTransferGraphApi(thermalResult.surface_performance)
+        .then(u => {
+          if (!active) { URL.revokeObjectURL(u); return; }
+          urls.push(u);
+          setTransferUrl(u);
+        })
+        .catch(() => { if (active) setTransferUrl(null); });
+    }
+    return () => {
+      active = false;
+      urls.forEach(u => URL.revokeObjectURL(u));
+    };
+  }, [thermalResult]);
+
+  useEffect(() => {
+    const samples = thermalResult?.nodal_temperature_samples;
+    if (!samples?.length) {
+      setContourUrl(null);
+      return;
+    }
+    let active = true;
+    let objUrl: string | null = null;
+    fetchThermalContourGraphApi({
+      samples,
+      geometry: thermalResult?.geometry,
+      timeLabel: thermalResult?.nodal_temperature_range_c?.time_label,
+      plane: contourPlane,
+    })
+      .then(u => {
+        if (!active) { URL.revokeObjectURL(u); return; }
+        objUrl = u;
+        setContourUrl(u);
+      })
+      .catch(() => { if (active) setContourUrl(null); });
+    return () => {
+      active = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [thermalResult, contourPlane]);
 
   if (!thermalResult && !simulationResult) {
     return (
@@ -399,6 +533,118 @@ export const ResultsPage: React.FC = () => {
             Rendering Matplotlib thermal profile from Elmer output...
           </div>
         )}
+        <p className="text-[11px] text-gray-500">
+          Indoor series: Elmer indoor-air probe. Outdoor series: climate boundary at the solver timestamps. Source simulation{' '}
+          {thermalResult?.simulation_id || 'not recorded'}.
+        </p>
+      </div>
+
+      <div className="bg-white rounded-3xl border border-[#E2DFD2] p-6 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-forest">VTU Thermal Contour &amp; Nodal Distribution</h2>
+            <p className="text-xs text-gray-500">
+              Interpolated contour from actual Elmer VTU nodal temperatures (°C). Distinct from the indoor-air monitoring probe.
+            </p>
+          </div>
+          <div className="flex items-center bg-[#FAF8F2] p-1 rounded-lg border border-[#D5D3C5] text-[11px] font-bold">
+            <button
+              type="button"
+              onClick={() => setContourPlane('plan')}
+              className={`px-2.5 py-1 rounded-md cursor-pointer ${contourPlane === 'plan' ? 'bg-[#064C42] text-white' : 'text-gray-600'}`}
+            >
+              Plan (X–Z)
+            </button>
+            <button
+              type="button"
+              onClick={() => setContourPlane('section')}
+              className={`px-2.5 py-1 rounded-md cursor-pointer ${contourPlane === 'section' ? 'bg-[#064C42] text-white' : 'text-gray-600'}`}
+            >
+              Section (X–Y)
+            </button>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {contourUrl ? (
+            <img src={contourUrl} alt="Elmer VTU thermal contour map" className="w-full h-auto rounded-2xl border border-[#E8E6DB]" />
+          ) : (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              VTU contour map unavailable until Elmer returns nodal temperatures.
+            </div>
+          )}
+          {nodalGraphUrl ? (
+            <img src={nodalGraphUrl} alt="Elmer nodal temperature samples" className="w-full h-auto rounded-2xl border border-[#E8E6DB]" />
+          ) : (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              {nodalGraphError || 'Nodal distribution is unavailable until Elmer returns node temperatures.'}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Wall & Roof Heat Flux + Envelope Transfer Graphs */}
+      {(fluxGraphUrl || transferUrl) && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          {fluxGraphUrl && (
+            <div className="bg-white rounded-3xl border border-[#E2DFD2] p-5 shadow-xs space-y-2">
+              <h2 className="text-base font-bold text-forest">Wall &amp; Roof Heat Flux (W/m²)</h2>
+              <p className="text-xs text-gray-500">
+                Hourly area-averaged normal heat flux from Elmer FluxSolver (+ loss / − gain).
+              </p>
+              <img src={fluxGraphUrl} alt="Wall and roof heat flux chart" className="w-full h-auto rounded-2xl border border-[#E8E6DB]" />
+            </div>
+          )}
+          {transferUrl && (
+            <div className="bg-white rounded-3xl border border-[#E2DFD2] p-5 shadow-xs space-y-2">
+              <h2 className="text-base font-bold text-forest">Envelope Heat Transfer Breakdown (W)</h2>
+              <p className="text-xs text-gray-500">
+                Surface-integrated heat transfer across walls, roof, glazing/infiltration, and ground slab.
+              </p>
+              <img src={transferUrl} alt="Envelope surface heat transfer bar chart" className="w-full h-auto rounded-2xl border border-[#E8E6DB]" />
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="bg-white rounded-3xl border border-[#E2DFD2] p-6 shadow-xs space-y-3">
+        <h2 className="text-base font-bold text-forest">Initial vs Optimized Temperature</h2>
+        {comparisonResult ? (
+          <>
+            <p className="text-xs text-gray-500">
+              Method: {comparisonResult.optimization_method || 'weighted_rule'}. Climate dataset{' '}
+              {comparisonResult.climate_dataset_id || 'unknown'} hash {comparisonResult.climate_dataset_hash || 'n/a'}.
+              Initial run {comparisonResult.initial_simulation_id}. Optimized run {comparisonResult.optimized_simulation_id}.
+            </p>
+            <ul className="text-xs text-gray-700 list-disc pl-5 space-y-1">
+              {(comparisonResult.geometry_changes || []).map(change => (
+                <li key={change}>{change}</li>
+              ))}
+            </ul>
+            {compareGraphUrl ? (
+              <img src={compareGraphUrl} alt="Initial versus optimized indoor temperature from Elmer" className="w-full h-auto rounded-2xl border border-[#E8E6DB]" />
+            ) : (
+              <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                {compareGraphError || 'Comparison chart is rendering from the two Elmer hourly series.'}
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="rounded-2xl bg-[#FAF8F2] p-3">
+                <div className="font-bold text-earth">Initial indoor probe</div>
+                <div>Mean {comparisonResult.current_result.mean_indoor_temp}°C</div>
+                <div>Min {comparisonResult.current_result.min_indoor_temp}°C · Max {comparisonResult.current_result.max_indoor_temp}°C</div>
+              </div>
+              <div className="rounded-2xl bg-[#E6F2E7] p-3">
+                <div className="font-bold text-forest">Optimized indoor probe</div>
+                <div>Mean {comparisonResult.recommended_result.mean_indoor_temp}°C</div>
+                <div>Min {comparisonResult.recommended_result.min_indoor_temp}°C · Max {comparisonResult.recommended_result.max_indoor_temp}°C</div>
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="p-4 rounded-xl bg-[#FAF8F2] text-xs text-gray-600">
+            The optimized shelter has not been simulated. Use Compare Envelope to run Elmer on a modified geometry. No comparison curve is shown until that run finishes.
+          </div>
+        )}
       </div>
 
       {/* Surface-Wise Thermal Performance Table */}
@@ -522,6 +768,13 @@ export const ResultsPage: React.FC = () => {
           </ul>
         </div>
       )}
+
+      <StageNavBar
+        backPage="current-simulation"
+        backLabel="Back to Current Simulation"
+        nextPage="optimization"
+        nextLabel="Continue to Architectural Optimization"
+      />
     </div>
   );
 };

@@ -441,7 +441,7 @@ export const OnboardingWizard: React.FC = () => {
   const handleFinish = () => {
     setIsOnboardingOpen(false);
     setStep(1);
-    setActivePage('design');
+    setActivePage('climate');
   };
 
   const handleProcessFile = async (file: File, refM?: number, scale?: string) => {
@@ -467,17 +467,31 @@ export const OnboardingWizard: React.FC = () => {
         currentDesign?.id
       );
       setFloorPlanAnalysis(result);
+      const layoutRooms = result.extracted_layout?.rooms;
+      const layoutParts = result.extracted_layout?.partitions;
+      const advPatch =
+        layoutRooms && layoutRooms.length > 0
+          ? {
+              ...currentDesign.advanced_settings,
+              custom_rooms: layoutRooms,
+              custom_partitions: layoutParts || [],
+              extracted_layout: result.extracted_layout,
+            }
+          : undefined;
+
       if (result.has_dimensions && result.length_m && result.width_m) {
-        // Automatically populate existing Length and Width fields
+        // Automatically populate existing Length and Width fields + extracted layout
         updateDesign({
           length_m: result.length_m,
           width_m: result.width_m,
-          floorplan_id: result.floorplan_id
+          floorplan_id: result.floorplan_id,
+          ...(advPatch ? { advanced_settings: advPatch } : {}),
         });
         setDimensionsApplied(true);
-      } else if (result.floorplan_id) {
+      } else if (result.floorplan_id || advPatch) {
         updateDesign({
-          floorplan_id: result.floorplan_id
+          ...(result.floorplan_id ? { floorplan_id: result.floorplan_id } : {}),
+          ...(advPatch ? { advanced_settings: advPatch } : {}),
         });
       }
     } catch (err: any) {
@@ -520,6 +534,15 @@ export const OnboardingWizard: React.FC = () => {
     setAnalysisError(null);
     setDimensionsApplied(false);
     setCalibrationRefM('');
+    updateDesign({
+      floorplan_id: undefined,
+      advanced_settings: {
+        ...currentDesign.advanced_settings,
+        custom_rooms: undefined,
+        custom_partitions: undefined,
+        extracted_layout: null,
+      },
+    });
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -1108,6 +1131,11 @@ export const OnboardingWizard: React.FC = () => {
                               {floorPlanAnalysis.detected_scale && (
                                 <span className="bg-white/80 px-2 py-0.5 rounded-md font-medium border border-[#A5D6A7]">
                                   Scale: <strong>{floorPlanAnalysis.detected_scale}</strong>
+                                </span>
+                              )}
+                              {floorPlanAnalysis.extracted_layout?.rooms && floorPlanAnalysis.extracted_layout.rooms.length > 0 && (
+                                <span className="bg-white/80 px-2 py-0.5 rounded-md font-medium border border-[#A5D6A7]">
+                                  Layout: <strong>{floorPlanAnalysis.extracted_layout.rooms.length} rooms extracted</strong> ({floorPlanAnalysis.extracted_layout.rooms.map(r => r.label).slice(0, 4).join(', ')}{floorPlanAnalysis.extracted_layout.rooms.length > 4 ? '…' : ''})
                                 </span>
                               )}
                               <span className="bg-white/80 px-2 py-0.5 rounded-md font-medium border border-[#A5D6A7]">

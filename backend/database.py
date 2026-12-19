@@ -39,7 +39,7 @@ engine = create_engine(
     echo=False
 )
 
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, expire_on_commit=False, bind=engine)
 Base = declarative_base()
 
 def get_db():
@@ -208,6 +208,77 @@ def init_db():
                     conn.commit()
             except Exception:
                 pass
+
+            # 9. Versioned architectural geometry columns on shelters
+            shelter_geom_migrations = [
+                ("geometry_config", "JSON NULL"),
+                ("optimized_geometry_config", "JSON NULL"),
+                ("parent_shelter_id", "VARCHAR(100) NULL"),
+            ]
+            for col_name, col_def in shelter_geom_migrations:
+                exists = conn.execute(text(f"SHOW COLUMNS FROM shelters LIKE '{col_name}'")).fetchone()
+                if not exists:
+                    conn.execute(text(f"ALTER TABLE shelters ADD COLUMN {col_name} {col_def}"))
+                    conn.commit()
+
+            # 10. Enhanced metadata columns on thermal_simulations
+            ts_migrations = [
+                ("design_version", "VARCHAR(30) NOT NULL DEFAULT 'current'"),
+                ("parent_simulation_id", "VARCHAR(100) NULL"),
+                ("climate_dataset_id", "VARCHAR(80) NULL"),
+                ("climate_dataset_hash", "VARCHAR(64) NULL"),
+                ("geometry_fingerprint", "VARCHAR(64) NULL"),
+                ("elmer_version", "VARCHAR(120) NULL"),
+                ("mesh_info", "JSON NULL"),
+                ("case_dir", "VARCHAR(500) NULL"),
+                ("error_message", "TEXT NULL"),
+                ("metadata_json", "JSON NULL"),
+                ("started_at", "DATETIME NULL"),
+            ]
+            for col_name, col_def in ts_migrations:
+                exists = conn.execute(text(f"SHOW COLUMNS FROM thermal_simulations LIKE '{col_name}'")).fetchone()
+                if not exists:
+                    conn.execute(text(f"ALTER TABLE thermal_simulations ADD COLUMN {col_name} {col_def}"))
+                    conn.commit()
+
+            # 11. Enhanced metadata & versioned payload columns on optimization_runs
+            opt_run_migrations = [
+                ("shelter_id", "VARCHAR(100) NULL"),
+                ("user_id", "VARCHAR(100) NULL"),
+                ("status", "VARCHAR(50) NOT NULL DEFAULT 'pending'"),
+                ("engine", "VARCHAR(50) NOT NULL DEFAULT 'elmer_fem'"),
+                ("progress_stage", "VARCHAR(200) NULL"),
+                ("error_message", "TEXT NULL"),
+                ("initial_simulation_id", "VARCHAR(100) NULL"),
+                ("optimized_simulation_id", "VARCHAR(100) NULL"),
+                ("climate_dataset_id", "VARCHAR(80) NULL"),
+                ("climate_dataset_hash", "VARCHAR(64) NULL"),
+                ("climate_regime", "VARCHAR(50) NULL"),
+                ("objective_name", "VARCHAR(150) NULL"),
+                ("current_score", "FLOAT NULL"),
+                ("optimized_score", "FLOAT NULL"),
+                ("recommendation_status", "VARCHAR(40) NOT NULL DEFAULT 'pending'"),
+                ("changes_json", "JSON NULL"),
+                ("reasoning_json", "JSON NULL"),
+                ("current_design_json", "JSON NULL"),
+                ("optimized_design_json", "JSON NULL"),
+                ("current_geometry_json", "JSON NULL"),
+                ("optimized_geometry_json", "JSON NULL"),
+                ("thickness_overrides_json", "JSON NULL"),
+                ("created_at", "DATETIME DEFAULT CURRENT_TIMESTAMP"),
+                ("completed_at", "DATETIME NULL"),
+            ]
+            for col_name, col_def in opt_run_migrations:
+                try:
+                    col_row = conn.execute(text(f"SHOW COLUMNS FROM optimization_runs LIKE '{col_name}'")).fetchone()
+                    if not col_row:
+                        conn.execute(text(f"ALTER TABLE optimization_runs ADD COLUMN {col_name} {col_def}"))
+                        conn.commit()
+                    elif col_name in ("status", "engine") and (col_row[4] is None):
+                        conn.execute(text(f"ALTER TABLE optimization_runs MODIFY COLUMN {col_name} {col_def}"))
+                        conn.commit()
+                except Exception:
+                    pass
 
     except Exception as e:
         # Table might not exist yet or alter failed; non-fatal

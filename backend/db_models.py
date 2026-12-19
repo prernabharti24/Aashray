@@ -102,6 +102,9 @@ class ShelterModel(Base):
     advanced_settings = Column(JSON, nullable=True)
     status = Column(String(50), default="in_progress")  # 'in_progress', 'completed'
     redesigned_config = Column(JSON, nullable=True)
+    geometry_config = Column(JSON, nullable=True)
+    optimized_geometry_config = Column(JSON, nullable=True)
+    parent_shelter_id = Column(String(100), nullable=True, index=True)
     last_active_step = Column(String(50), default="design")
     is_default = Column(Boolean, default=False)
     created_at = Column(DateTime, server_default=func.now())
@@ -127,17 +130,58 @@ class ThermalSimulationModel(Base):
     simulation_id = Column(String(100), primary_key=True, index=True)
     user_id = Column(String(100), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     shelter_id = Column(String(100), ForeignKey("shelters.id", ondelete="CASCADE"), nullable=False, index=True)
+    design_version = Column(String(30), nullable=False, default="current", index=True)  # 'current' | 'optimized'
+    parent_simulation_id = Column(String(100), nullable=True)
     simulation_type = Column(String(50), nullable=False)  # 'steady_state' | 'transient'
     simulation_status = Column(String(50), nullable=False, default="queued")  # 'queued' | 'running' | 'completed' | 'failed'
+    climate_dataset_id = Column(String(80), nullable=True)
+    climate_dataset_hash = Column(String(64), nullable=True, index=True)
+    geometry_fingerprint = Column(String(64), nullable=True)
+    elmer_version = Column(String(120), nullable=True)
+    mesh_info = Column(JSON, nullable=True)
+    case_dir = Column(String(500), nullable=True)
+    error_message = Column(Text, nullable=True)
+    metadata_json = Column(JSON, nullable=True)
     input_parameters = Column(JSON, nullable=True)
     weather_conditions = Column(JSON, nullable=True)
     material_configuration = Column(JSON, nullable=True)
     result_location = Column(String(500), nullable=True)
     solver_log_location = Column(String(500), nullable=True)
+    started_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     completed_at = Column(DateTime, nullable=True)
 
     shelter = relationship("ShelterModel", back_populates="thermal_simulations")
+
+
+class OptimizationRunModel(Base):
+    __tablename__ = "optimization_runs"
+
+    id = Column(String(100), primary_key=True, index=True)
+    shelter_id = Column(String(100), ForeignKey("shelters.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(100), nullable=True, index=True)
+    status = Column(String(50), nullable=False, default="pending")  # 'pending' | 'running' | 'completed' | 'failed'
+    engine = Column(String(50), nullable=False, default="elmer_fem")
+    progress_stage = Column(String(200), nullable=True)
+    error_message = Column(Text, nullable=True)
+    initial_simulation_id = Column(String(100), nullable=True)
+    optimized_simulation_id = Column(String(100), nullable=True)
+    climate_dataset_id = Column(String(80), nullable=True)
+    climate_dataset_hash = Column(String(64), nullable=True)
+    climate_regime = Column(String(50), nullable=True)
+    objective_name = Column(String(150), nullable=True)
+    current_score = Column(Float, nullable=True)
+    optimized_score = Column(Float, nullable=True)
+    recommendation_status = Column(String(40), nullable=False, default="pending")  # 'improved' | 'not_recommended' | 'neutral' | 'pending'
+    changes_json = Column(JSON, nullable=True)
+    reasoning_json = Column(JSON, nullable=True)
+    current_design_json = Column(JSON, nullable=True)
+    optimized_design_json = Column(JSON, nullable=True)
+    current_geometry_json = Column(JSON, nullable=True)
+    optimized_geometry_json = Column(JSON, nullable=True)
+    thickness_overrides_json = Column(JSON, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    completed_at = Column(DateTime, nullable=True)
 
 
 class SimulationModel(Base):

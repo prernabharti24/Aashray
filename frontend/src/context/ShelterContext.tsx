@@ -12,7 +12,9 @@ import type {
   ArchitectProfile,
   ProjectSummary,
   ProjectDetailResponse,
-  CreateProjectInput
+  CreateProjectInput,
+  ArchitecturalGeometry,
+  OptimizationPlanResponse
 } from '../types';
 import {
   DEFAULT_SHELTER,
@@ -25,6 +27,9 @@ import {
   getThermalSimulationStatusApi,
   getThermalSimulationResultsApi,
   fetchRecommendationApi,
+  generateArchitectureApi,
+  createOptimizationPlanApi,
+  compareTwoElmerRunsApi,
   getAuthToken,
   setAuthToken,
   fetchCurrentUserApi,
@@ -35,6 +40,9 @@ import {
 
 export interface RunThermalOptions {
   simulationType?: 'steady_state' | 'transient';
+  designVersion?: 'current' | 'optimized';
+  parentSimulationId?: string;
+  designOverride?: ShelterDesign;
   wallThicknessM?: number;
   roofThicknessM?: number;
   insulationThicknessM?: number;
@@ -122,9 +130,25 @@ interface ShelterContextType {
   setSimulationResult: (res: SimulationResult | null) => void;
   thermalResult: ThermalSimulationResult | null;
   setThermalResult: (res: ThermalSimulationResult | null) => void;
+  optimizedThermalResult: ThermalSimulationResult | null;
+  setOptimizedThermalResult: (res: ThermalSimulationResult | null) => void;
+  currentGeometry: ArchitecturalGeometry | null;
+  setCurrentGeometry: (geom: ArchitecturalGeometry | null) => void;
+  optimizedGeometry: ArchitecturalGeometry | null;
+  setOptimizedGeometry: (geom: ArchitecturalGeometry | null) => void;
+  optimizedDesign: ShelterDesign | null;
+  setOptimizedDesign: (design: ShelterDesign | null) => void;
+  optimizationPlan: OptimizationPlanResponse | null;
+  setOptimizationPlan: (plan: OptimizationPlanResponse | null) => void;
+  refreshCurrentGeometry: (overrideDesign?: ShelterDesign) => Promise<ArchitecturalGeometry | null>;
+  generateOptimizationPlan: () => Promise<OptimizationPlanResponse>;
+  runOptimizedSimulation: () => Promise<ThermalSimulationResult>;
+  buildVerifiedComparison: () => Promise<ComparisonResponse>;
   elmerHealth: ElmerHealthStatus | null;
   refreshElmerHealth: () => Promise<void>;
   simulationStatus: ThermalSimulationStatus | null;
+  simulationFailed: boolean;
+  optimizedSimulationFailed: boolean;
   comparisonResult: ComparisonResponse | null;
   setComparisonResult: (res: ComparisonResponse | null) => void;
   isOnboardingOpen: boolean;
@@ -147,6 +171,10 @@ interface ShelterContextType {
   // Architect Workspace & Auth
   currentUser: ArchitectProfile | null;
   authToken: string | null;
+  isAuthChecking: boolean;
+  intendedPage: string | null;
+  authInitialTab: 'login' | 'signup';
+  openAuthScreen: (tab?: 'login' | 'signup', targetPage?: string | null) => void;
   currentProjectId: string | null;
   activeProjectSummary: ProjectSummary | null;
   login: (token: string, user: User, rememberMe?: boolean) => Promise<void>;
@@ -157,13 +185,61 @@ interface ShelterContextType {
   refreshProfile: () => Promise<void>;
 }
 
+const VALID_PAGES = new Set([
+  'home',
+  'login',
+  'signup',
+  'dashboard',
+  'workspace',
+  'design',
+  'climate',
+  'current-model',
+  'simulation',
+  'current-simulation',
+  'results',
+  'optimization',
+  'modified-model',
+  'optimized-simulation',
+  'comparison',
+  'report',
+]);
+
+function pageFromLocationPath(pathname: string): { page: string; tab?: 'login' | 'signup' } {
+  const clean = pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (!clean || clean === 'home') return { page: 'home' };
+  if (clean === 'signup') return { page: 'login', tab: 'signup' };
+  if (clean === 'login') return { page: 'login', tab: 'login' };
+  if (clean === 'projects' || clean === 'my-projects') return { page: 'workspace' };
+  if (VALID_PAGES.has(clean)) return { page: clean };
+  return { page: 'home' };
+}
+
+function pathForPage(page: string, tab?: 'login' | 'signup'): string {
+  if (page === 'home') return '/';
+  if (page === 'login' && tab === 'signup') return '/signup';
+  return `/${page}`;
+}
+
 const ShelterContext = createContext<ShelterContextType | undefined>(undefined);
 
 export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const initialRoute = typeof window !== 'undefined'
+    ? pageFromLocationPath(window.location.pathname)
+    : { page: 'home' as const };
   const [currentDesign, setCurrentDesign] = useState<ShelterDesign>(DEFAULT_SHELTER);
-  const [activePage, setActivePage] = useState<string>('home');
+  const [activePageState, setActivePageState] = useState<string>(initialRoute.page);
+  const [intendedPage, setIntendedPage] = useState<string | null>(null);
+  const [authInitialTab, setAuthInitialTab] = useState<'login' | 'signup'>(initialRoute.tab || 'login');
+  const [isAuthChecking, setIsAuthChecking] = useState<boolean>(() => Boolean(getAuthToken()));
   const [simulationResult, setSimulationResult] = useState<SimulationResult | null>(null);
   const [thermalResult, setThermalResult] = useState<ThermalSimulationResult | null>(null);
+  const [optimizedThermalResult, setOptimizedThermalResult] = useState<ThermalSimulationResult | null>(null);
+  const [currentGeometry, setCurrentGeometry] = useState<ArchitecturalGeometry | null>(null);
+  const [optimizedGeometry, setOptimizedGeometry] = useState<ArchitecturalGeometry | null>(null);
+  const [optimizedDesign, setOptimizedDesign] = useState<ShelterDesign | null>(null);
+  const [optimizationPlan, setOptimizationPlan] = useState<OptimizationPlanResponse | null>(null);
+  const [simulationFailed, setSimulationFailed] = useState<boolean>(false);
+  const [optimizedSimulationFailed, setOptimizedSimulationFailed] = useState<boolean>(false);
   const [elmerHealth, setElmerHealth] = useState<ElmerHealthStatus | null>(null);
   const [simulationStatus, setSimulationStatus] = useState<ThermalSimulationStatus | null>(null);
   const [comparisonResult, setComparisonResult] = useState<ComparisonResponse | null>(null);
@@ -191,6 +267,43 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [authToken, setAuthTokenState] = useState<string | null>(getAuthToken());
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
   const [activeProjectSummary, setActiveProjectSummary] = useState<ProjectSummary | null>(null);
+
+  const setActivePage = (page: string) => {
+    const normalized = page === 'signup' ? 'login' : page;
+    if (page === 'signup') setAuthInitialTab('signup');
+    setActivePageState(normalized);
+    if (typeof window !== 'undefined') {
+      const targetUrl = pathForPage(normalized, page === 'signup' ? 'signup' : undefined);
+      if (window.location.pathname !== targetUrl) {
+        window.history.pushState({ page: normalized }, '', targetUrl);
+      }
+    }
+  };
+
+  const openAuthScreen = (tab: 'login' | 'signup' = 'login', targetPage?: string | null) => {
+    setAuthInitialTab(tab);
+    if (targetPage && targetPage !== 'home' && targetPage !== 'login' && targetPage !== 'signup') {
+      setIntendedPage(targetPage);
+    }
+    setActivePageState('login');
+    if (typeof window !== 'undefined') {
+      const targetUrl = pathForPage('login', tab);
+      if (window.location.pathname !== targetUrl) {
+        window.history.pushState({ page: 'login', tab }, '', targetUrl);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      const parsed = pageFromLocationPath(window.location.pathname);
+      if (parsed.tab) setAuthInitialTab(parsed.tab);
+      setActivePageState(parsed.page);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const refreshElmerHealth = async () => {
     try {
@@ -232,13 +345,19 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setAuthToken(null);
           setCurrentUser(null);
           setAuthTokenState(null);
+        })
+        .finally(() => {
+          setIsAuthChecking(false);
         });
+    } else {
+      setIsAuthChecking(false);
     }
   }, []);
 
   const login = async (token: string, user: User, rememberMe = true) => {
     setAuthToken(token, rememberMe);
     setAuthTokenState(token);
+    setIsAuthChecking(false);
     try {
       const profile = await fetchCurrentUserApi();
       setCurrentUser(profile);
@@ -250,17 +369,30 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
         completed_projects: 0
       });
     }
-    setActivePage('workspace');
+    const destination = intendedPage && intendedPage !== 'login' ? intendedPage : 'workspace';
+    setIntendedPage(null);
+    setActivePage(destination);
   };
 
   const logout = () => {
     setAuthToken(null);
     setAuthTokenState(null);
     setCurrentUser(null);
+    setIntendedPage(null);
     setCurrentProjectId(null);
     setActiveProjectSummary(null);
     setCurrentDesign(DEFAULT_SHELTER);
     setSimulationResult(null);
+    setThermalResult(null);
+    setOptimizedThermalResult(null);
+    setCurrentGeometry(null);
+    setOptimizedGeometry(null);
+    setOptimizedDesign(null);
+    setOptimizationPlan(null);
+    setComparisonResult(null);
+    setSimulationStatus(null);
+    setSimulationFailed(false);
+    setOptimizedSimulationFailed(false);
     setHasSimulated(false);
     setActivePage('home');
   };
@@ -283,17 +415,33 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setCurrentProjectId(projectId);
       setActiveProjectSummary(detail.project);
 
+      setOptimizedThermalResult(null);
+      setOptimizedGeometry(null);
+      setOptimizedDesign(null);
+      setOptimizationPlan(null);
+      setComparisonResult(null);
+      setSimulationStatus(null);
+      setSimulationFailed(false);
+      setOptimizedSimulationFailed(false);
+
       if (detail.latest_thermal_simulation) {
         setThermalResult(detail.latest_thermal_simulation);
         setSimulationResult(thermalToLegacySummary(detail.latest_thermal_simulation));
+        setCurrentGeometry(
+          detail.latest_thermal_simulation.geometry?.envelope
+            ? (detail.latest_thermal_simulation.geometry as ArchitecturalGeometry)
+            : null
+        );
         setHasSimulated(true);
       } else if (detail.latest_simulation) {
         setThermalResult(null);
         setSimulationResult(detail.latest_simulation);
+        setCurrentGeometry(null);
         setHasSimulated(true);
       } else {
         setThermalResult(null);
         setSimulationResult(null);
+        setCurrentGeometry(null);
         setHasSimulated(false);
       }
 
@@ -338,6 +486,16 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
 
       setSimulationResult(null);
+      setThermalResult(null);
+      setOptimizedThermalResult(null);
+      setCurrentGeometry(null);
+      setOptimizedGeometry(null);
+      setOptimizedDesign(null);
+      setOptimizationPlan(null);
+      setComparisonResult(null);
+      setSimulationStatus(null);
+      setSimulationFailed(false);
+      setOptimizedSimulationFailed(false);
       setHasSimulated(false);
       setIsLoading(false);
       await refreshProfile();
@@ -370,6 +528,35 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
         ...(patch.advanced_settings || {})
       }
     }));
+
+    const thermalKeys: Array<keyof ShelterDesign> = [
+      'location_id',
+      'shelter_type',
+      'length_m',
+      'width_m',
+      'height_m',
+      'orientation_deg',
+      'wall_material_id',
+      'roof_material_id',
+      'insulation_id',
+      'window_count',
+      'window_width_m',
+      'window_height_m',
+      'glazing_id',
+      'advanced_settings',
+    ];
+    if (thermalKeys.some(k => k in patch)) {
+      setThermalResult(null);
+      setSimulationResult(null);
+      setHasSimulated(false);
+      setSimulationFailed(false);
+      setOptimizationPlan(null);
+      setOptimizedDesign(null);
+      setOptimizedGeometry(null);
+      setOptimizedThermalResult(null);
+      setOptimizedSimulationFailed(false);
+      setComparisonResult(null);
+    }
   };
 
   const runThermalSimulation = async (options: RunThermalOptions = {}): Promise<ThermalSimulationResult> => {
@@ -377,18 +564,24 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
       throw new Error('An Elmer FEM simulation is already running. Please wait for it to finish.');
     }
 
+    const version = options.designVersion || 'current';
+    const targetDesign = options.designOverride || currentDesign;
     inFlightSimRef.current = true;
     const runToken = ++activeSimRunIdRef.current;
     setIsLoading(true);
     setSimulationStatus(null);
+    if (version === 'optimized') setOptimizedSimulationFailed(false);
+    else setSimulationFailed(false);
     try {
-      const activeClimate = (climates || []).find(c => c.id === currentDesign.location_id);
+      const activeClimate = (climates || []).find(c => c.id === targetDesign.location_id);
       const simType = options.simulationType || 'transient';
       const useBg = options.runInBackground ?? true;
 
       const resp = await runThermalSimulationApi({
-        design: currentDesign,
+        design: targetDesign,
         simulationType: simType,
+        designVersion: version,
+        parentSimulationId: options.parentSimulationId,
         wallThicknessM: options.wallThicknessM,
         roofThicknessM: options.roofThicknessM,
         insulationThicknessM: options.insulationThicknessM,
@@ -410,7 +603,7 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (!unmountedRef.current) {
           setSimulationStatus({
             simulation_id: simId,
-            shelter_id: currentDesign.id,
+            shelter_id: targetDesign.id,
             simulation_type: simType,
             status: 'queued',
             progress_stage: 'Queued for Elmer FEM execution',
@@ -459,11 +652,30 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       if (!unmountedRef.current) {
-        setThermalResult(finalRes);
-        setSimulationResult(thermalToLegacySummary(finalRes));
-        setHasSimulated(true);
+        if (version === 'optimized') {
+          setOptimizedThermalResult(finalRes);
+          if (finalRes.geometry?.envelope) {
+            setOptimizedGeometry(finalRes.geometry as ArchitecturalGeometry);
+          }
+        } else {
+          setThermalResult(finalRes);
+          setSimulationResult(thermalToLegacySummary(finalRes));
+          setHasSimulated(true);
+          if (finalRes.geometry?.envelope) {
+            setCurrentGeometry(finalRes.geometry as ArchitecturalGeometry);
+          }
+          // Invalidate stale comparison/optimized run if baseline changed
+          setOptimizedThermalResult(null);
+          setComparisonResult(null);
+        }
       }
       return finalRes;
+    } catch (err) {
+      if (!unmountedRef.current) {
+        if (version === 'optimized') setOptimizedSimulationFailed(true);
+        else setSimulationFailed(true);
+      }
+      throw err;
     } finally {
       inFlightSimRef.current = false;
       if (!unmountedRef.current) {
@@ -472,9 +684,92 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   };
 
+  const refreshCurrentGeometry = async (overrideDesign?: ShelterDesign): Promise<ArchitecturalGeometry | null> => {
+    const target = overrideDesign || currentDesign;
+    try {
+      const geom = await generateArchitectureApi({ design: target, designVersion: 'current' });
+      setCurrentGeometry(geom);
+      return geom;
+    } catch (e) {
+      console.warn('Could not refresh canonical geometry from backend:', e);
+      return null;
+    }
+  };
+
+  const generateOptimizationPlan = async (): Promise<OptimizationPlanResponse> => {
+    setIsLoading(true);
+    try {
+      const activeClimate = (climates || []).find(c => c.id === currentDesign.location_id);
+      const plan = await createOptimizationPlanApi({
+        design: currentDesign,
+        initialSimulationId: thermalResult?.simulation_id,
+        climateOverride: activeClimate,
+      });
+      setOptimizationPlan(plan);
+      setOptimizedDesign(plan.optimized_design);
+      setOptimizedGeometry(plan.optimized_geometry);
+      setCurrentGeometry(plan.current_geometry);
+      // Clear stale optimized simulation until user runs it
+      setOptimizedThermalResult(null);
+      setComparisonResult(null);
+      return plan;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const runOptimizedSimulation = async (): Promise<ThermalSimulationResult> => {
+    const plan = optimizationPlan || (await generateOptimizationPlan());
+    const optDesign = optimizedDesign || plan.optimized_design;
+    const ov = plan.thickness_overrides || {};
+    const res = await runThermalSimulation({
+      designOverride: optDesign,
+      designVersion: 'optimized',
+      parentSimulationId: thermalResult?.simulation_id,
+      simulationType: 'transient',
+      wallThicknessM: ov.wall_thickness_m,
+      roofThicknessM: ov.roof_thickness_m,
+      insulationThicknessM: ov.insulation_thickness_m,
+      initialTempC: thermalResult?.timestep_metadata?.initial_temp_c,
+      runInBackground: true,
+    });
+    if (thermalResult?.simulation_id) {
+      try {
+        const comp = await compareTwoElmerRunsApi({
+          design: currentDesign,
+          initialSimulationId: thermalResult.simulation_id,
+          optimizedSimulationId: res.simulation_id,
+        });
+        setComparisonResult(comp);
+      } catch (e) {
+        console.warn('Auto-comparison warning:', e);
+      }
+    }
+    return res;
+  };
+
+  const buildVerifiedComparison = async (): Promise<ComparisonResponse> => {
+    if (!thermalResult?.simulation_id || !optimizedThermalResult?.simulation_id) {
+      throw new Error('Both Current and Optimized Elmer FEM simulations must complete before final comparison.');
+    }
+    setIsLoading(true);
+    try {
+      const comp = await compareTwoElmerRunsApi({
+        design: currentDesign,
+        initialSimulationId: thermalResult.simulation_id,
+        optimizedSimulationId: optimizedThermalResult.simulation_id,
+      });
+      setComparisonResult(comp);
+      return comp;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const runSimulation = async (initialTemp?: number): Promise<SimulationResult> => {
     const res = await runThermalSimulation({
       simulationType: 'transient',
+      designVersion: 'current',
       initialTempC: initialTemp,
       runInBackground: true,
     });
@@ -482,10 +777,17 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const runComparison = async (): Promise<ComparisonResponse> => {
+    if (thermalResult?.simulation_id && optimizedThermalResult?.simulation_id) {
+      return buildVerifiedComparison();
+    }
     setIsLoading(true);
     try {
-      const comp = await fetchRecommendationApi(currentDesign);
+      const comp = await fetchRecommendationApi(currentDesign, thermalResult?.simulation_id);
       setComparisonResult(comp);
+      if (comp.recommended_design) setOptimizedDesign(comp.recommended_design);
+      if (comp.optimized_geometry && 'envelope' in comp.optimized_geometry) {
+        setOptimizedGeometry(comp.optimized_geometry as ArchitecturalGeometry);
+      }
       setIsLoading(false);
       return comp;
     } catch (e) {
@@ -500,9 +802,27 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
       id: `shelter_${Date.now()}`,
       name: `${currentDesign.name} (Optimized)`
     });
-    setSimulationResult(comparisonResult?.recommended_result || null);
+    if (optimizedThermalResult) {
+      setThermalResult(optimizedThermalResult);
+      setSimulationResult(thermalToLegacySummary(optimizedThermalResult));
+      setHasSimulated(true);
+    } else {
+      setThermalResult(null);
+      setSimulationResult(comparisonResult?.recommended_result || null);
+      setHasSimulated(Boolean(comparisonResult?.recommended_result));
+    }
+    if (optimizedGeometry) {
+      setCurrentGeometry(optimizedGeometry);
+    } else {
+      setCurrentGeometry(null);
+    }
+    setOptimizedThermalResult(null);
+    setOptimizedGeometry(null);
+    setOptimizedDesign(null);
+    setOptimizationPlan(null);
+    setComparisonResult(null);
     setIsComparisonOpen(false);
-    setActivePage('results');
+    setActivePage(optimizedThermalResult ? 'results' : 'current-model');
   };
 
   const addCustomClimate = (climate: Climate) => {
@@ -523,15 +843,31 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
         currentDesign,
         setCurrentDesign,
         updateDesign,
-        activePage,
+        activePage: activePageState,
         setActivePage,
         simulationResult,
         setSimulationResult,
         thermalResult,
         setThermalResult,
+        optimizedThermalResult,
+        setOptimizedThermalResult,
+        currentGeometry,
+        setCurrentGeometry,
+        optimizedGeometry,
+        setOptimizedGeometry,
+        optimizedDesign,
+        setOptimizedDesign,
+        optimizationPlan,
+        setOptimizationPlan,
+        refreshCurrentGeometry,
+        generateOptimizationPlan,
+        runOptimizedSimulation,
+        buildVerifiedComparison,
         elmerHealth,
         refreshElmerHealth,
         simulationStatus,
+        simulationFailed,
+        optimizedSimulationFailed,
         comparisonResult,
         setComparisonResult,
         isOnboardingOpen,
@@ -552,6 +888,10 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
         applyRecommendedDesign,
         currentUser,
         authToken,
+        isAuthChecking,
+        intendedPage,
+        authInitialTab,
+        openAuthScreen,
         currentProjectId,
         activeProjectSummary,
         login,
